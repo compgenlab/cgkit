@@ -8,6 +8,8 @@ import (
 	_ "github.com/compgenlab/cghts/htsio/bam"
 	_ "github.com/compgenlab/cghts/htsio/cram"
 	_ "github.com/compgenlab/cghts/htsio/sam"
+	"io"
+
 	"github.com/compgenlab/cghts/seqio"
 	"github.com/compgenlab/cghts/support/sequtils"
 	"github.com/compgenlab/cghts/support/stringutils"
@@ -47,25 +49,34 @@ already written; a supplementary one (0x800) is another piece of a chimeric
 read, usually hard-clipped to that piece. --include-secondary and
 --include-supplementary write them too. --flag-exclude adds to this default.
 
---R1 / --R2 write only the first / second read of each pair (flags 0x40 /
-0x80), one file per run, so a paired BAM becomes two FASTQ files:
+Paired reads. --R1 FILE and --R2 FILE write the first and second read of each
+pair to their own files, in matching order; --interleaved writes each pair as
+R1 then R2 to the one output. The input does not need to be sorted by name:
+mates are matched in a single pass, holding a read in memory only while its
+mate is close ahead (--pair-window) and spilling the rest to temporary files
+(--tmpdir) that are paired at the end. A coordinate-sorted input spills only
+pairs whose mates align far apart; a name-sorted one spills almost nothing.
+A read whose mate is absent (filtered out, or not in the input) and a read
+that is not paired at all go to --singletons FILE, or are dropped with a count
+on stderr. --R1 and --R2 may also be given alone, one run each: the order is
+a function of the input, so two runs still line up. Read names are written
+unchanged, without /1 or /2.
 
-  sam-tofastq --R1 in.bam reads_R1.fastq.gz
-  sam-tofastq --R2 in.bam reads_R2.fastq.gz
-
-The two files line up only if every pair is written to both in the same order,
-so --R1/--R2 refuse a coordinate-sorted input (sort by name first, or collate)
-and the filters that can keep one mate and drop the other (--region, --ref,
---min-mapq, tag filters). Read names are written as they are, without /1 or /2.`
+  sam-tofastq in.bam --R1 reads_R1.fastq.gz --R2 reads_R2.fastq.gz
+  sam-tofastq --interleaved in.bam | bwa mem -p ref.fa -`
 
 // samToFastxOpts holds one command's flags; sam-tofasta and sam-tofastq each
 // have their own, since cobra binds a flag to a variable per command.
 type samToFastxOpts struct {
 	reader    samReaderFlags
 	writeTags []string
-	r1, r2    bool
 
 	includeSecondary, includeSupplementary bool
+
+	r1Path, r2Path, singlesPath string
+	interleaved                 bool
+	pairWindow, maxBuffered     int
+	tmpDir                      string
 }
 
 // flagExclude returns --flag-exclude plus the secondary/supplementary bits
@@ -81,40 +92,30 @@ func (o *samToFastxOpts) flagExclude() int {
 	return ex
 }
 
-// mateFlag returns the SAM flag bit --R1/--R2 require (0 when neither is set).
-func (o *samToFastxOpts) mateFlag() int {
-	switch {
-	case o.r1:
-		return 0x40
-	case o.r2:
-		return 0x80
-	}
-	return 0
+func (o *samToFastxOpts) paired() bool {
+	return o.r1Path != "" || o.r2Path != "" || o.interleaved
 }
 
-// checkMateSelection refuses the --R1/--R2 runs whose two output files would
-// not pair up. Each run is a separate pass that cannot see the other, so the
-// only way to keep R1 and R2 files in step is to make sure both passes keep
-// the same pairs in the same order: no coordinate order (mates are written
-// wherever each one aligned) and no filter that judges a mate on its own.
-func (o *samToFastxOpts) checkMateSelection(header *htsio.SamHeader, hasTagFilters bool) error {
-	sel := "--R1"
-	if o.r2 {
-		sel = "--R2"
+// checkPairing refuses the flag combinations a paired run cannot honour.
+func (o *samToFastxOpts) checkPairing(args []string) error {
+	if !o.paired() {
+		if o.singlesPath != "" {
+			return fmt.Errorf("--singletons needs --R1, --R2 or --interleaved")
+		}
+		return nil
 	}
+	split := o.r1Path != "" || o.r2Path != ""
 	switch {
-	case o.reader.region != "":
-		return fmt.Errorf("%s cannot be combined with --region: a pair whose mates align apart keeps only the mate inside it", sel)
-	case o.reader.ref != "":
-		return fmt.Errorf("%s cannot be combined with --ref: a pair whose mates align to different references keeps only one", sel)
-	case o.reader.minMapQ > 0:
-		return fmt.Errorf("%s cannot be combined with --min-mapq: mates have their own mapping qualities, so one can pass and the other not", sel)
-	case hasTagFilters:
-		return fmt.Errorf("%s cannot be combined with tag filters: mates carry their own tags, so one can pass and the other not", sel)
-	}
-	if so := headerSortOrder(header); so == "coordinate" {
-		return fmt.Errorf("%s needs a name-grouped input, but this one is coordinate-sorted (@HD SO:coordinate): "+
-			"the R1 and R2 files would list pairs in different orders. Sort by name (samtools sort -n) or collate (samtools collate) first", sel)
+	case split && o.interleaved:
+		return fmt.Errorf("--interleaved writes both mates to one output; it cannot be combined with --R1/--R2")
+	case split && len(args) > 1:
+		return fmt.Errorf("with --R1/--R2 the reads go to those files; drop the output argument %q", args[1])
+	case o.r1Path != "" && o.r1Path == o.r2Path:
+		return fmt.Errorf("--R1 and --R2 name the same file; use --interleaved for one output")
+	case o.includeSecondary || o.includeSupplementary:
+		return fmt.Errorf("pairing needs one record per mate; it cannot be combined with --include-secondary or --include-supplementary")
+	case o.pairWindow < 0 || o.maxBuffered < 1:
+		return fmt.Errorf("--pair-window must be ≥ 0 and --max-buffered ≥ 1")
 	}
 	return nil
 }
@@ -137,118 +138,216 @@ func headerSortOrder(header *htsio.SamHeader) string {
 	return ""
 }
 
-// runSamToFastx converts SAM/BAM/CRAM reads to FASTA (fastq=false) or FASTQ
-// (fastq=true). Reverse-strand reads are reverse-complemented. Tags listed in
-// writeTags are emitted into the record comment as tab-delimited SAM
-// tag:type:value fields; tags absent from a record are omitted.
-func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxOpts) error {
+// fxWriter writes fragments as FASTA or FASTQ.
+type fxWriter struct {
+	fa *seqio.FastaWriter
+	fq *seqio.FastqWriter
+}
 
+func (w *fxWriter) write(f *fragment) error {
+	if w.fq != nil {
+		if err := w.fq.WriteRecord(f.name, f.comment, f.seq, f.qual); err != nil {
+			return fmt.Errorf("write FASTQ: %w", err)
+		}
+		return nil
+	}
+	if err := w.fa.WriteRecord(f.name, f.comment, f.seq); err != nil {
+		return fmt.Errorf("write FASTA: %w", err)
+	}
+	return nil
+}
+
+// close flushes the output and writes any gzip trailer, so its error is the
+// one that says whether the file is whole.
+func (w *fxWriter) close() error {
+	if w.fq != nil {
+		return w.fq.Close()
+	}
+	return w.fa.Close()
+}
+
+// openFx opens path for writing, or stdout for "" or "-".
+func openFx(stdout io.Writer, what, path string, fastq bool) (*fxWriter, error) {
+	if path == "" || path == "-" {
+		if fastq {
+			return &fxWriter{fq: seqio.NewFastqWriter(stdout)}, nil
+		}
+		return &fxWriter{fa: seqio.NewFastaWriter(stdout)}, nil
+	}
+	if err := locator.CheckLocalOutput(what, path); err != nil {
+		return nil, err
+	}
+	if fastq {
+		w, err := seqio.OpenFastqWriter(path)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", what, err)
+		}
+		return &fxWriter{fq: w}, nil
+	}
+	w, err := seqio.OpenFastaWriter(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", what, err)
+	}
+	return &fxWriter{fa: w}, nil
+}
+
+// toFragment turns a record back into the read as sequenced: a reverse-strand
+// alignment stores the reverse complement, so it is flipped back, quality
+// reversed alongside so the two still line up base for base.
+func toFragment(rec *htsio.SamRecord, tags []string) *fragment {
+	seq, qual := rec.Seq, rec.Qual
+	if rec.IsReverse() {
+		seq = sequtils.ReverseComplement(seq)
+		qual = stringutils.ReverseString(qual)
+	}
+	return &fragment{
+		name:    rec.ReadName,
+		comment: buildTagComment(rec, tags),
+		seq:     seq,
+		qual:    qual,
+		mate:    mateOf(rec.Flag),
+	}
+}
+
+// runSamToFastx converts SAM/BAM/CRAM reads to FASTA (fastq=false) or FASTQ
+// (fastq=true), either one read at a time or, with --R1/--R2/--interleaved,
+// as matched pairs.
+func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxOpts) error {
+	if err := o.checkPairing(args); err != nil {
+		return err
+	}
 	opts, err := o.reader.buildReaderOpts()
 	if err != nil {
 		return err
 	}
-	tagFilters, err := o.reader.tags.parse()
-	if err != nil {
-		return err
-	}
-	hasTagFilters := len(tagFilters) > 0
 	opts.FlagFilter(o.flagExclude())
-	if mate := o.mateFlag(); mate != 0 {
-		opts.FlagRequired(o.reader.flagRequired | mate)
-	}
-
 	tags := normalizeTags(o.writeTags)
 
-	inputFile := args[0]
-	reader, err := htsio.OpenSamReader(cmd.Context(), inputFile, opts)
+	reader, err := htsio.OpenSamReader(cmd.Context(), args[0], opts)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-
-	if o.mateFlag() != 0 {
-		header, err := reader.Header()
-		if err != nil {
-			return fmt.Errorf("read header: %w", err)
-		}
-		if err := o.checkMateSelection(header, hasTagFilters); err != nil {
-			return err
-		}
+	header, err := reader.Header()
+	if err != nil {
+		return fmt.Errorf("read header: %w", err)
 	}
 
-	// Before the output is opened, so a bad region leaves no empty file behind.
+	// Before any output is opened, so a bad region leaves no empty file behind.
 	records, err := o.reader.records(reader)
 	if err != nil {
 		return err
 	}
 
-	var fastaWriter *seqio.FastaWriter
-	var fastqWriter *seqio.FastqWriter
-
-	if len(args) > 1 {
-		outputFile := args[1]
-		if err := locator.CheckLocalOutput("output", outputFile); err != nil {
-			return err
+	// Every writer is closed exactly once, and the first close error is the
+	// one returned: a close is where a full disk shows up.
+	var writers []*fxWriter
+	open := func(what, path string) (*fxWriter, error) {
+		w, err := openFx(cmd.OutOrStdout(), what, path, fastq)
+		if err == nil {
+			writers = append(writers, w)
 		}
-		if fastq {
-			fastqWriter, err = seqio.OpenFastqWriter(outputFile)
-			if err != nil {
-				return fmt.Errorf("open FASTQ output: %w", err)
-			}
-		} else {
-			fastaWriter, err = seqio.OpenFastaWriter(outputFile)
-			if err != nil {
-				return fmt.Errorf("open FASTA output: %w", err)
+		return w, err
+	}
+	closeAll := func() error {
+		var first error
+		for _, w := range writers {
+			if err := w.close(); err != nil && first == nil {
+				first = err
 			}
 		}
-	} else {
-		if fastq {
-			fastqWriter = seqio.NewFastqWriter(cmd.OutOrStdout())
-		} else {
-			fastaWriter = seqio.NewFastaWriter(cmd.OutOrStdout())
-		}
+		writers = nil
+		return first
 	}
-	if fastqWriter != nil {
-		defer fastqWriter.Close()
-	}
-	if fastaWriter != nil {
-		defer fastaWriter.Close()
-	}
+	defer closeAll()
 
-	for rec, err := range records {
+	if !o.paired() {
+		out := ""
+		if len(args) > 1 {
+			out = args[1]
+		}
+		w, err := open("output", out)
 		if err != nil {
 			return err
 		}
-
-		seq := rec.Seq
-		qual := rec.Qual
-
-		// Reverse complement if on reverse strand.
-		if rec.IsReverse() {
-			seq = sequtils.ReverseComplement(seq)
-			qual = stringutils.ReverseString(qual)
-		}
-
-		comment := buildTagComment(rec, tags)
-
-		if fastq {
-			if err := fastqWriter.WriteRecord(rec.ReadName, comment, seq, qual); err != nil {
-				return fmt.Errorf("write FASTQ: %w", err)
+		for rec, err := range records {
+			if err != nil {
+				return err
 			}
-		} else {
-			if err := fastaWriter.WriteRecord(rec.ReadName, comment, seq); err != nil {
-				return fmt.Errorf("write FASTA: %w", err)
+			if err := w.write(toFragment(rec, tags)); err != nil {
+				return err
+			}
+		}
+		return closeAll()
+	}
+
+	var r1w, r2w, singles *fxWriter
+	if o.interleaved {
+		out := ""
+		if len(args) > 1 {
+			out = args[1]
+		}
+		if r1w, err = open("output", out); err != nil {
+			return err
+		}
+		r2w = r1w
+	} else {
+		if o.r1Path != "" {
+			if r1w, err = open("--R1", o.r1Path); err != nil {
+				return err
+			}
+		}
+		if o.r2Path != "" {
+			if r2w, err = open("--R2", o.r2Path); err != nil {
+				return err
 			}
 		}
 	}
-
-	// Close explicitly: the deferred closes discard their errors, and this is
-	// where the buffered output is flushed and any gzip trailer written.
-	if fastqWriter != nil {
-		return fastqWriter.Close()
+	if o.singlesPath != "" {
+		if singles, err = open("--singletons", o.singlesPath); err != nil {
+			return err
+		}
 	}
-	if fastaWriter != nil {
-		return fastaWriter.Close()
+
+	// With a region the records come from the index, in coordinate order,
+	// whatever the header says.
+	coordSorted := headerSortOrder(header) == "coordinate" || o.reader.queryRegion() != ""
+	p := newPairer(coordSorted, o.pairWindow, o.maxBuffered, o.tmpDir,
+		func(a, b *fragment) error {
+			if r1w != nil {
+				if err := r1w.write(a); err != nil {
+					return err
+				}
+			}
+			if r2w != nil {
+				return r2w.write(b)
+			}
+			return nil
+		},
+		func(f *fragment) error {
+			if singles != nil {
+				return singles.write(f)
+			}
+			return nil
+		})
+	for rec, err := range records {
+		if err != nil {
+			p.spill.remove()
+			return err
+		}
+		if err := p.add(rec, toFragment(rec, tags)); err != nil {
+			p.spill.remove()
+			return err
+		}
+	}
+	if err := p.finish(); err != nil {
+		return err
+	}
+	if err := closeAll(); err != nil {
+		return err
+	}
+	if p.singles > 0 && singles == nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %d read(s) without a mate in the output were not written (--singletons FILE keeps them)\n", cmd.Name(), p.singles)
 	}
 	return nil
 }
@@ -295,12 +394,17 @@ func init() {
 		opts *samToFastxOpts
 	}{{samToFastaCmd, &samToFastaOpts}, {samToFastqCmd, &samToFastqOpts}} {
 		f := c.cmd.Flags()
-		f.StringArrayVar(&c.opts.writeTags, "write-tag", nil, "SAM tag to write into the read comment (repeatable; comma-separated)")
-		f.BoolVar(&c.opts.r1, "R1", false, "Write only the first read of each pair (flag 0x40)")
-		f.BoolVar(&c.opts.r2, "R2", false, "Write only the second read of each pair (flag 0x80)")
-		c.cmd.MarkFlagsMutuallyExclusive("R1", "R2")
-		f.BoolVar(&c.opts.includeSecondary, "include-secondary", false, "Also write secondary alignments (flag 0x100)")
-		f.BoolVar(&c.opts.includeSupplementary, "include-supplementary", false, "Also write supplementary alignments (flag 0x800)")
-		c.opts.reader.register(c.cmd)
+		o := c.opts
+		f.StringArrayVar(&o.writeTags, "write-tag", nil, "SAM tag to write into the read comment (repeatable; comma-separated)")
+		f.BoolVar(&o.includeSecondary, "include-secondary", false, "Also write secondary alignments (flag 0x100)")
+		f.BoolVar(&o.includeSupplementary, "include-supplementary", false, "Also write supplementary alignments (flag 0x800)")
+		f.StringVar(&o.r1Path, "R1", "", "Write the first read of each pair to this file, paired with --R2")
+		f.StringVar(&o.r2Path, "R2", "", "Write the second read of each pair to this file, paired with --R1")
+		f.BoolVar(&o.interleaved, "interleaved", false, "Write each pair as R1 then R2 to the one output")
+		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
+		f.IntVar(&o.pairWindow, "pair-window", 1_000_000, "With pairing, hold a read in memory only if its mate is at most this many bases ahead")
+		f.IntVar(&o.maxBuffered, "max-buffered", 1_000_000, "With pairing, spill to disk once this many reads are waiting for a mate")
+		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for pairing spill files (default: the system temp directory)")
+		o.reader.register(c.cmd)
 	}
 }

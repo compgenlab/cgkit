@@ -3,6 +3,7 @@ package samcmd
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -120,40 +121,146 @@ func TestSamToFastqSkipsSecondaryAndSupplementary(t *testing.T) {
 	}
 }
 
-const pairedSAM = "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:1000\n" +
+// coordSAM is a coordinate-sorted paired input with every case the pairer
+// has to get right: a close pair (p1), a pair split across references (x1,
+// spilled), a mapped read whose mate is unmapped and placed beside it (u1), a
+// pair whose mate is too far for the window (far), an unmapped pair at the
+// end (uu), a read whose mate has MAPQ 5 (lowq: a pair unless --min-mapq
+// drops the mate), a read whose mate is not in the file (orphan), and a read
+// that is not paired at all (single).
+const coordSAM = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:5000000\n@SQ\tSN:chr2\tLN:1000\n" +
 	"p1\t99\tchr1\t10\t60\t4M\t=\t100\t94\tACGT\tIIII\n" +
+	"x1\t65\tchr1\t50\t60\t4M\tchr2\t20\t0\tAAAA\tAAAA\n" +
+	"u1\t73\tchr1\t60\t60\t4M\t=\t60\t0\tCCCC\tCCCC\n" +
+	"u1\t133\tchr1\t60\t0\t*\t=\t60\t0\tGGGG\tGGGG\n" +
+	"lowq\t65\tchr1\t70\t60\t4M\t=\t80\t0\tTTTT\tTTTT\n" +
+	"lowq\t129\tchr1\t80\t5\t4M\t=\t70\t0\tCCGG\tCCGG\n" +
 	"p1\t147\tchr1\t100\t60\t4M\t=\t10\t-94\tAAAC\tJJJJ\n" +
-	"p2\t77\t*\t0\t0\t*\t*\t0\t0\tGGGG\tKKKK\n" +
-	"p2\t141\t*\t0\t0\t*\t*\t0\t0\tTTTT\tLLLL\n" +
-	"single\t0\tchr1\t300\t60\t4M\t*\t0\t0\tCCCC\tMMMM\n"
+	"orphan\t65\tchr1\t200\t60\t4M\t=\t250\t0\tGATC\tNNNN\n" +
+	"single\t0\tchr1\t300\t60\t4M\t*\t0\t0\tCCCC\tMMMM\n" +
+	"far\t97\tchr1\t400\t60\t4M\t=\t4000000\t0\tACAC\tKKKK\n" +
+	"far\t145\tchr1\t4000000\t60\t4M\t=\t400\t0\tTGTG\tLLLL\n" +
+	"x1\t129\tchr2\t20\t60\t4M\tchr1\t50\t0\tTTTT\tTTTT\n" +
+	"uu\t77\t*\t0\t0\t*\t*\t0\t0\tGGGA\tKKKK\n" +
+	"uu\t141\t*\t0\t0\t*\t*\t0\t0\tTTTA\tLLLL\n"
 
-func TestSamToFastxMateSelection(t *testing.T) {
-	in := writeSAM(t, pairedSAM)
-	if got, want := cmdtest.Run(t, InitCmd, "sam-tofastq", "--R1", in), "@p1\nACGT\n+\nIIII\n@p2\nGGGG\n+\nKKKK\n"; got != want {
-		t.Errorf("--R1:\n got %q\nwant %q", got, want)
+// fastqRecs reads a FASTQ file into "name seq" strings, one per record.
+func fastqRecs(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// p1's R2 is reverse-strand: written back in the read's own orientation.
-	if got, want := cmdtest.Run(t, InitCmd, "sam-tofasta", "--R2", in), ">p1\nGTTT\n>p2\nTTTT\n"; got != want {
-		t.Errorf("--R2:\n got %q\nwant %q", got, want)
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	var recs []string
+	for i := 0; i+3 < len(lines); i += 4 {
+		recs = append(recs, strings.TrimPrefix(lines[i], "@")+" "+lines[i+1])
 	}
-	if _, err := cmdtest.RunErr(InitCmd, "sam-tofastq", "--R1", "--R2", in); err == nil {
-		t.Error("--R1 with --R2 was accepted")
+	return recs
+}
+
+func names(recs []string) []string {
+	var out []string
+	for _, r := range recs {
+		out = append(out, strings.Fields(r)[0])
+	}
+	return out
+}
+
+func TestSamToFastqPairs(t *testing.T) {
+	in := writeSAM(t, coordSAM)
+	for _, extra := range [][]string{
+		nil,
+		// Everything through the spill files: the result must not change.
+		{"--pair-window", "0"},
+		{"--max-buffered", "1"},
+	} {
+		dir, tmp := t.TempDir(), t.TempDir()
+		r1, r2, se := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq"), filepath.Join(dir, "se.fq")
+		args := append([]string{"sam-tofastq", "--tmpdir", tmp,
+			"--R1", r1, "--R2", r2, "--singletons", se}, extra...)
+		cmdtest.Run(t, InitCmd, append(args, in)...)
+
+		got1, got2 := fastqRecs(t, r1), fastqRecs(t, r2)
+		if !slices.Equal(names(got1), names(got2)) {
+			t.Fatalf("%v: R1 and R2 files are out of step:\nR1 %v\nR2 %v", extra, names(got1), names(got2))
+		}
+		slices.Sort(got1)
+		slices.Sort(got2)
+		// p1's R2 and far's R2 are reverse-strand: back in read orientation.
+		if want := []string{"far ACAC", "lowq TTTT", "p1 ACGT", "u1 CCCC", "uu GGGA", "x1 AAAA"}; !slices.Equal(got1, want) {
+			t.Errorf("%v: R1 = %v, want %v", extra, got1, want)
+		}
+		if want := []string{"far CACA", "lowq CCGG", "p1 GTTT", "u1 GGGG", "uu TTTA", "x1 TTTT"}; !slices.Equal(got2, want) {
+			t.Errorf("%v: R2 = %v, want %v", extra, got2, want)
+		}
+		if got, want := fastqRecs(t, se), []string{"orphan GATC", "single CCCC"}; !slices.Equal(slices.Sorted(slices.Values(got)), want) {
+			t.Errorf("%v: singletons = %v, want %v", extra, got, want)
+		}
+		if left, _ := os.ReadDir(tmp); len(left) != 0 {
+			t.Errorf("%v: spill files left behind in --tmpdir: %v", extra, left)
+		}
 	}
 }
 
-// R1 and R2 files pair up only if both runs keep the same pairs in the same
-// order; these inputs and filters would break that silently.
-func TestSamToFastxMateSelectionRefusals(t *testing.T) {
-	named := writeSAM(t, pairedSAM)
-	coord := writeSAM(t, strings.Replace(pairedSAM, "SO:queryname", "SO:coordinate", 1))
+// A per-read filter that drops one mate leaves the other a singleton rather
+// than putting the two files out of step. --min-mapq also drops unmapped reads
+// (MAPQ 0), so u1 loses its mate and uu goes entirely.
+func TestSamToFastqFilteredMate(t *testing.T) {
+	in := writeSAM(t, coordSAM)
+	dir := t.TempDir()
+	r1, r2, se := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq"), filepath.Join(dir, "se.fq")
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--min-mapq", "20", "--R1", r1, "--R2", r2, "--singletons", se, in)
+	if got, want := slices.Sorted(slices.Values(names(fastqRecs(t, r1)))), []string{"far", "p1", "x1"}; !slices.Equal(got, want) {
+		t.Errorf("pairs = %v, want %v", got, want)
+	}
+	if got, want := slices.Sorted(slices.Values(names(fastqRecs(t, se)))), []string{"lowq", "orphan", "single", "u1"}; !slices.Equal(got, want) {
+		t.Errorf("singletons = %v, want %v", got, want)
+	}
+}
+
+// --R1 and --R2 run separately must still line up, so the order has to be a
+// function of the input alone, spills included.
+func TestSamToFastqSeparateMateRunsLineUp(t *testing.T) {
+	in := writeSAM(t, coordSAM)
+	dir := t.TempDir()
+	r1, r2 := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq")
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--max-buffered", "1", "--R1", r1, in)
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--max-buffered", "1", "--R2", r2, in)
+	if a, b := names(fastqRecs(t, r1)), names(fastqRecs(t, r2)); !slices.Equal(a, b) || len(a) != 6 {
+		t.Errorf("separate runs out of step:\nR1 %v\nR2 %v", a, b)
+	}
+}
+
+func TestSamToFastaInterleaved(t *testing.T) {
+	in := writeSAM(t, "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:1000\n"+
+		"a\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n"+
+		"a\t141\t*\t0\t0\t*\t*\t0\t0\tCCCC\tIIII\n"+
+		// R2 before R1: interleaving still writes R1 first.
+		"b\t147\tchr1\t100\t60\t4M\t=\t10\t-94\tAAAC\tIIII\n"+
+		"b\t99\tchr1\t10\t60\t4M\t=\t100\t94\tACGT\tIIII\n")
+	got := cmdtest.Run(t, InitCmd, "sam-tofasta", "--interleaved", in)
+	if want := ">a\nAAAA\n>a\nCCCC\n>b\nACGT\n>b\nGTTT\n"; got != want {
+		t.Errorf("--interleaved:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestSamToFastxPairingRefusals(t *testing.T) {
+	in := writeSAM(t, coordSAM)
+	dup := writeSAM(t, "@HD\tVN:1.6\n"+
+		"d\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n"+
+		"d\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n")
+	out := filepath.Join(t.TempDir(), "x.fq")
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"--R1", coord}, "coordinate-sorted"},
-		{[]string{"--R2", "--min-mapq", "20", named}, "--min-mapq"},
-		{[]string{"--R1", "--ref", "chr1", named}, "--ref"},
-		{[]string{"--R1", "--region", "chr1:1-100", named}, "--region"},
+		{[]string{"--R1", out, "--include-secondary", in}, "one record per mate"},
+		{[]string{"--R1", out, in, "other.fq"}, "drop the output argument"},
+		{[]string{"--R1", out, "--R2", out, in}, "same file"},
+		{[]string{"--R1", out, "--interleaved", in}, "cannot be combined with --R1/--R2"},
+		{[]string{"--singletons", out, in}, "--singletons needs"},
+		{[]string{"--interleaved", dup}, "more than one R1 record"},
 	} {
 		_, err := cmdtest.RunErr(InitCmd, append([]string{"sam-tofastq"}, tc.args...)...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
