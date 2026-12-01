@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"github.com/compgenlab/cghts/seqio"
-	"github.com/compgenlab/cgkit/internal/extsort"
+	"github.com/compgenlab/cghts/support/extsort"
 	"github.com/compgenlab/cgkit/internal/fxout"
 	"github.com/compgenlab/cgkit/internal/locator"
 	"github.com/spf13/cobra"
@@ -151,6 +151,12 @@ func codec(bySeq bool) extsort.Codec[*record] {
 	}
 }
 
+// SortMemHelp explains a --sort-mem default in reads, for the help of every
+// command that sorts sequence records. A buffered record costs about its
+// name, sequence, quality and comment plus ~96 bytes; 768M is samtools
+// sort's default.
+const SortMemHelp = "768M holds about 1.8 million 150 bp reads or 40,000 10 kb reads (process peak is about 1.5-2x this)"
+
 // Opts are the flags fasta-sort and fastq-sort share.
 type Opts struct {
 	By      string
@@ -163,7 +169,7 @@ type Opts struct {
 func (o *Opts) Register(cmd *cobra.Command) {
 	f := cmd.Flags()
 	f.StringVar(&o.By, "by", "name", "Sort by: name or seq")
-	f.StringVar(&o.SortMem, "sort-mem", "768M", "Records held in memory per sort run before spilling to disk; "+extsort.MemHelp)
+	f.StringVar(&o.SortMem, "sort-mem", "768M", "Records held in memory per sort run before spilling to disk; "+SortMemHelp)
 	f.StringVar(&o.TmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 	f.BoolVar(&o.Gz, "gz", false, "Gzip-compress the output, stdout included (a name ending in .gz always is)")
 }

@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/compgenlab/cghts/htsio"
-	"github.com/compgenlab/cgkit/internal/extsort"
+	"github.com/compgenlab/cghts/support/extsort"
 )
 
 // fragment is one candidate record for a read, ready to write: its sequence

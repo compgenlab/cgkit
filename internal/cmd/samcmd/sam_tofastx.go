@@ -9,9 +9,10 @@ import (
 	_ "github.com/compgenlab/cghts/htsio/cram"
 	_ "github.com/compgenlab/cghts/htsio/sam"
 
+	"github.com/compgenlab/cghts/support/extsort"
 	"github.com/compgenlab/cghts/support/sequtils"
 	"github.com/compgenlab/cghts/support/stringutils"
-	"github.com/compgenlab/cgkit/internal/extsort"
+	"github.com/compgenlab/cgkit/internal/fastxsort"
 	"github.com/compgenlab/cgkit/internal/fxout"
 	"github.com/spf13/cobra"
 )
@@ -421,7 +422,7 @@ func init() {
 		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
 		f.BoolVar(&o.gz, "gz", false, "Gzip-compress every output, stdout included (a name ending in .gz always is)")
 		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
-		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+extsort.MemHelp)
+		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+fastxsort.SortMemHelp)
 		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 		o.reader.register(c.cmd)
 	}

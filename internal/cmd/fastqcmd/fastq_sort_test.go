@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/compgenlab/cghts/support/extsort"
 	"github.com/compgenlab/cgkit/internal/cmdtest"
-	"github.com/compgenlab/cgkit/internal/extsort"
 )
 
 const sortFQ = "@r3 c3\nGGGG\n+\nIIII\n" +

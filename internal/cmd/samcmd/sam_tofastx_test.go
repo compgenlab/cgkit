@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/compgenlab/cghts/support/extsort"
 	"github.com/compgenlab/cgkit/internal/cmdtest"
-	"github.com/compgenlab/cgkit/internal/extsort"
 )
 
 // sam-tofasta and sam-tofastq had no tests, because both wrote to os.Stdout
