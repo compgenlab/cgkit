@@ -43,23 +43,28 @@ var samToFastqCmd = &cobra.Command{
 
 const samToFastxLongNotes = `
 
-Only primary alignments are written by default, so each read appears once.
-A secondary alignment (flag 0x100) is an alternative placement of a read
-already written; a supplementary one (0x800) is another piece of a chimeric
-read, usually hard-clipped to that piece. --include-secondary and
---include-supplementary write them too. --flag-exclude adds to this default.
+Only primary alignments are written by default. A secondary alignment (flag
+0x100) is an alternative placement of a read already written; a supplementary
+one (0x800) is another piece of a chimeric read, usually hard-clipped to that
+piece. --include-secondary and --include-supplementary write them too, and
+--flag-exclude adds to this default. A record with no sequence (SEQ "*", as
+aligners often write for secondary alignments) is skipped and counted.
 
-Paired reads. --R1 FILE and --R2 FILE write the first and second read of each
-pair to their own files, in matching order; --interleaved writes each pair as
-R1 then R2 to the one output. The input does not need to be sorted by name:
-mates are matched in a single pass, holding a read in memory only while its
-mate is close ahead (--pair-window) and spilling the rest to temporary files
-(--tmpdir) that are paired at the end. A coordinate-sorted input spills only
-pairs whose mates align far apart; a name-sorted one spills almost nothing.
-A read whose mate is absent (filtered out, or not in the input) and a read
-that is not paired at all go to --singletons FILE, or are dropped with a count
-on stderr. --R1 and --R2 may also be given alone, one run each: the order is
-a function of the input, so two runs still line up. Read names are written
+Pairs. --R1 FILE and --R2 FILE write the first and second read of each pair to
+their own files; --interleaved writes each pair as R1 then R2 to the one
+output. --dedup writes each read once without pairing. In these modes every
+record is grouped by read name before anything is written (an external merge
+sort: --sort-mem of records at a time are sorted and spilled to --tmpdir, then
+merged), so the input can be in any order and nothing about a read is decided
+until all of its records are in hand. Each mate is written from its best
+record: whole before hard-clipped, primary before secondary, longer before
+shorter, then first in the input; supplementary records are never used. A
+read with no primary record is still written from a secondary one that has a
+sequence. Extra primary records are duplicates, dropped and counted. A mate
+whose partner is absent (filtered out, or not in the input), and a read that
+is not paired, go to --singletons FILE, or are dropped with a count on stderr.
+Output is in read-name order; it depends only on the input, so --R1 and --R2
+may also be given in separate runs and still line up. Read names are written
 unchanged, without /1 or /2.
 
   sam-tofastq in.bam --R1 reads_R1.fastq.gz --R2 reads_R2.fastq.gz
@@ -74,15 +79,29 @@ type samToFastxOpts struct {
 	includeSecondary, includeSupplementary bool
 
 	r1Path, r2Path, singlesPath string
-	interleaved                 bool
-	pairWindow, maxBuffered     int
-	tmpDir                      string
+	interleaved, dedup          bool
+	sortMem, tmpDir             string
 }
 
-// flagExclude returns --flag-exclude plus the secondary/supplementary bits
-// not asked for with --include-*.
+func (o *samToFastxOpts) paired() bool {
+	return o.r1Path != "" || o.r2Path != "" || o.interleaved
+}
+
+// grouped reports whether records are grouped by name before writing.
+func (o *samToFastxOpts) grouped() bool {
+	return o.paired() || o.dedup
+}
+
+// flagExclude returns the flag bits the reader drops. Streaming, that is
+// --flag-exclude plus whichever of secondary/supplementary was not asked for.
+// Grouped, supplementary records are always dropped (only ever part of a
+// read) and secondary ones kept as candidates, used only where no primary
+// record exists; --flag-exclude 0x100 drops them too.
 func (o *samToFastxOpts) flagExclude() int {
 	ex := o.reader.flagExclude
+	if o.grouped() {
+		return ex | 0x800
+	}
 	if !o.includeSecondary {
 		ex |= 0x100
 	}
@@ -92,50 +111,24 @@ func (o *samToFastxOpts) flagExclude() int {
 	return ex
 }
 
-func (o *samToFastxOpts) paired() bool {
-	return o.r1Path != "" || o.r2Path != "" || o.interleaved
-}
-
-// checkPairing refuses the flag combinations a paired run cannot honour.
-func (o *samToFastxOpts) checkPairing(args []string) error {
-	if !o.paired() {
-		if o.singlesPath != "" {
-			return fmt.Errorf("--singletons needs --R1, --R2 or --interleaved")
-		}
-		return nil
-	}
+// checkModes refuses the flag combinations that cannot be honoured.
+func (o *samToFastxOpts) checkModes(args []string) error {
 	split := o.r1Path != "" || o.r2Path != ""
 	switch {
+	case o.singlesPath != "" && !o.paired():
+		return fmt.Errorf("--singletons needs --R1, --R2 or --interleaved")
 	case split && o.interleaved:
 		return fmt.Errorf("--interleaved writes both mates to one output; it cannot be combined with --R1/--R2")
 	case split && len(args) > 1:
 		return fmt.Errorf("with --R1/--R2 the reads go to those files; drop the output argument %q", args[1])
 	case o.r1Path != "" && o.r1Path == o.r2Path:
 		return fmt.Errorf("--R1 and --R2 name the same file; use --interleaved for one output")
-	case o.includeSecondary || o.includeSupplementary:
-		return fmt.Errorf("pairing needs one record per mate; it cannot be combined with --include-secondary or --include-supplementary")
-	case o.pairWindow < 0 || o.maxBuffered < 1:
-		return fmt.Errorf("--pair-window must be ≥ 0 and --max-buffered ≥ 1")
+	case o.dedup && o.paired():
+		return fmt.Errorf("--dedup is implied by --R1/--R2/--interleaved; drop it")
+	case o.grouped() && (o.includeSecondary || o.includeSupplementary):
+		return fmt.Errorf("pairing and --dedup write one record per read; they cannot be combined with --include-secondary or --include-supplementary")
 	}
 	return nil
-}
-
-// headerSortOrder returns the @HD SO value, or "" when there is none.
-func headerSortOrder(header *htsio.SamHeader) string {
-	if header == nil {
-		return ""
-	}
-	for _, line := range header.Lines {
-		if !strings.HasPrefix(line, "@HD\t") {
-			continue
-		}
-		for _, field := range strings.Split(line, "\t")[1:] {
-			if v, ok := strings.CutPrefix(field, "SO:"); ok {
-				return v
-			}
-		}
-	}
-	return ""
 }
 
 // fxWriter writes fragments as FASTA or FASTQ.
@@ -191,6 +184,13 @@ func openFx(stdout io.Writer, what, path string, fastq bool) (*fxWriter, error) 
 	return &fxWriter{fa: w}, nil
 }
 
+// hasSequence reports whether a record carries the read's bases. Aligners
+// commonly write SEQ "*" for secondary alignments; written out, that would be
+// a read whose sequence and quality are both the single character "*".
+func hasSequence(rec *htsio.SamRecord) bool {
+	return rec.Seq != "" && rec.Seq != "*"
+}
+
 // toFragment turns a record back into the read as sequenced: a reverse-strand
 // alignment stores the reverse complement, so it is flipped back, quality
 // reversed alongside so the two still line up base for base.
@@ -201,20 +201,26 @@ func toFragment(rec *htsio.SamRecord, tags []string) *fragment {
 		qual = stringutils.ReverseString(qual)
 	}
 	return &fragment{
-		name:    rec.ReadName,
-		comment: buildTagComment(rec, tags),
-		seq:     seq,
-		qual:    qual,
-		mate:    mateOf(rec.Flag),
+		name:      rec.ReadName,
+		comment:   buildTagComment(rec, tags),
+		seq:       seq,
+		qual:      qual,
+		mate:      mateOf(rec.Flag),
+		secondary: rec.IsSecondary(),
+		clipped:   isHardClipped(rec),
 	}
 }
 
 // runSamToFastx converts SAM/BAM/CRAM reads to FASTA (fastq=false) or FASTQ
-// (fastq=true), either one read at a time or, with --R1/--R2/--interleaved,
-// as matched pairs.
+// (fastq=true): streamed one record at a time, or, with --R1/--R2/
+// --interleaved/--dedup, grouped by read name first.
 func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxOpts) error {
-	if err := o.checkPairing(args); err != nil {
+	if err := o.checkModes(args); err != nil {
 		return err
+	}
+	memLimit, err := parseByteSize(o.sortMem)
+	if err != nil {
+		return fmt.Errorf("--sort-mem: %w", err)
 	}
 	opts, err := o.reader.buildReaderOpts()
 	if err != nil {
@@ -228,10 +234,6 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		return err
 	}
 	defer reader.Close()
-	header, err := reader.Header()
-	if err != nil {
-		return fmt.Errorf("read header: %w", err)
-	}
 
 	// Before any output is opened, so a bad region leaves no empty file behind.
 	records, err := o.reader.records(reader)
@@ -261,12 +263,17 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	}
 	defer closeAll()
 
-	if !o.paired() {
-		out := ""
-		if len(args) > 1 {
-			out = args[1]
-		}
-		w, err := open("output", out)
+	positional := ""
+	if len(args) > 1 {
+		positional = args[1]
+	}
+	var noSeq int
+	report := func(format string, a ...any) {
+		fmt.Fprintf(cmd.ErrOrStderr(), cmd.Name()+": "+format+"\n", a...)
+	}
+
+	if !o.grouped() {
+		w, err := open("output", positional)
 		if err != nil {
 			return err
 		}
@@ -274,24 +281,48 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 			if err != nil {
 				return err
 			}
+			if !hasSequence(rec) {
+				noSeq++
+				continue
+			}
 			if err := w.write(toFragment(rec, tags)); err != nil {
 				return err
 			}
 		}
-		return closeAll()
+		if err := closeAll(); err != nil {
+			return err
+		}
+		if noSeq > 0 {
+			report("%d record(s) with no sequence (SEQ *) were skipped", noSeq)
+		}
+		return nil
 	}
 
-	var r1w, r2w, singles *fxWriter
-	if o.interleaved {
-		out := ""
-		if len(args) > 1 {
-			out = args[1]
+	// Grouped: every record goes into the sort first, so a read is only
+	// written once all of its records have been seen.
+	g := newGrouper(memLimit, o.tmpDir)
+	defer g.remove()
+	for rec, err := range records {
+		if err != nil {
+			return err
 		}
-		if r1w, err = open("output", out); err != nil {
+		if !hasSequence(rec) {
+			noSeq++
+			continue
+		}
+		if err := g.add(toFragment(rec, tags)); err != nil {
+			return err
+		}
+	}
+
+	var r1w, r2w, singles, all *fxWriter
+	switch {
+	case o.interleaved:
+		if r1w, err = open("output", positional); err != nil {
 			return err
 		}
 		r2w = r1w
-	} else {
+	case o.paired():
 		if o.r1Path != "" {
 			if r1w, err = open("--R1", o.r1Path); err != nil {
 				return err
@@ -302,6 +333,10 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 				return err
 			}
 		}
+	default: // --dedup
+		if all, err = open("output", positional); err != nil {
+			return err
+		}
 	}
 	if o.singlesPath != "" {
 		if singles, err = open("--singletons", o.singlesPath); err != nil {
@@ -309,45 +344,73 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		}
 	}
 
-	// With a region the records come from the index, in coordinate order,
-	// whatever the header says.
-	coordSorted := headerSortOrder(header) == "coordinate" || o.reader.queryRegion() != ""
-	p := newPairer(coordSorted, o.pairWindow, o.maxBuffered, o.tmpDir,
-		func(a, b *fragment) error {
-			if r1w != nil {
-				if err := r1w.write(a); err != nil {
-					return err
+	var pairs, single, duplicates, fallbacks int
+	writeSingle := func(f *fragment) error {
+		single++
+		if singles != nil {
+			return singles.write(f)
+		}
+		return nil
+	}
+	err = g.groups(func(group []*fragment) error {
+		c := chooseRecords(group)
+		duplicates += c.duplicates
+		fallbacks += c.fallbacks
+		if all != nil {
+			for _, f := range c.best {
+				if f != nil {
+					if err := all.write(f); err != nil {
+						return err
+					}
 				}
 			}
-			if r2w != nil {
-				return r2w.write(b)
+			return nil
+		}
+		if c.best[0] != nil {
+			if err := writeSingle(c.best[0]); err != nil {
+				return err
+			}
+		}
+		r1, r2 := c.best[1], c.best[2]
+		if r1 == nil || r2 == nil {
+			for _, f := range []*fragment{r1, r2} {
+				if f != nil {
+					if err := writeSingle(f); err != nil {
+						return err
+					}
+				}
 			}
 			return nil
-		},
-		func(f *fragment) error {
-			if singles != nil {
-				return singles.write(f)
+		}
+		pairs++
+		if r1w != nil {
+			if err := r1w.write(r1); err != nil {
+				return err
 			}
-			return nil
-		})
-	for rec, err := range records {
-		if err != nil {
-			p.spill.remove()
-			return err
 		}
-		if err := p.add(rec, toFragment(rec, tags)); err != nil {
-			p.spill.remove()
-			return err
+		if r2w != nil {
+			return r2w.write(r2)
 		}
-	}
-	if err := p.finish(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if err := closeAll(); err != nil {
 		return err
 	}
-	if p.singles > 0 && singles == nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %d read(s) without a mate in the output were not written (--singletons FILE keeps them)\n", cmd.Name(), p.singles)
+
+	if noSeq > 0 {
+		report("%d record(s) with no sequence (SEQ *) were skipped", noSeq)
+	}
+	if duplicates > 0 {
+		report("%d duplicate primary record(s) were dropped (one record written per read)", duplicates)
+	}
+	if fallbacks > 0 {
+		report("%d read(s) had no whole primary record and were written from a secondary or hard-clipped one", fallbacks)
+	}
+	if o.paired() && single > 0 && singles == nil {
+		report("%d read(s) without a mate were not written (--singletons FILE keeps them)", single)
 	}
 	return nil
 }
@@ -398,13 +461,13 @@ func init() {
 		f.StringArrayVar(&o.writeTags, "write-tag", nil, "SAM tag to write into the read comment (repeatable; comma-separated)")
 		f.BoolVar(&o.includeSecondary, "include-secondary", false, "Also write secondary alignments (flag 0x100)")
 		f.BoolVar(&o.includeSupplementary, "include-supplementary", false, "Also write supplementary alignments (flag 0x800)")
-		f.StringVar(&o.r1Path, "R1", "", "Write the first read of each pair to this file, paired with --R2")
-		f.StringVar(&o.r2Path, "R2", "", "Write the second read of each pair to this file, paired with --R1")
+		f.StringVar(&o.r1Path, "R1", "", "Write the first read of each pair to this file")
+		f.StringVar(&o.r2Path, "R2", "", "Write the second read of each pair to this file")
 		f.BoolVar(&o.interleaved, "interleaved", false, "Write each pair as R1 then R2 to the one output")
+		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
 		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
-		f.IntVar(&o.pairWindow, "pair-window", 1_000_000, "With pairing, hold a read in memory only if its mate is at most this many bases ahead")
-		f.IntVar(&o.maxBuffered, "max-buffered", 1_000_000, "With pairing, spill to disk once this many reads are waiting for a mate")
-		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for pairing spill files (default: the system temp directory)")
+		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk (process peak is about 1.5-2x this)")
+		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 		o.reader.register(c.cmd)
 	}
 }

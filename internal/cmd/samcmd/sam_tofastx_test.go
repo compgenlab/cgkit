@@ -1,6 +1,7 @@
 package samcmd
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -169,12 +170,19 @@ func names(recs []string) []string {
 
 func TestSamToFastqPairs(t *testing.T) {
 	in := writeSAM(t, coordSAM)
+	defer func(n int) { mergeFanIn = n }(mergeFanIn)
 	for _, extra := range [][]string{
 		nil,
-		// Everything through the spill files: the result must not change.
-		{"--pair-window", "0"},
-		{"--max-buffered", "1"},
+		// One record per sort run, merged in one level and then in several:
+		// the result must not change.
+		{"--sort-mem", "1"},
+		{"--sort-mem", "1", "fanin2"},
 	} {
+		mergeFanIn = 64
+		if slices.Contains(extra, "fanin2") {
+			mergeFanIn = 2
+			extra = extra[:2]
+		}
 		dir, tmp := t.TempDir(), t.TempDir()
 		r1, r2, se := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq"), filepath.Join(dir, "se.fq")
 		args := append([]string{"sam-tofastq", "--tmpdir", tmp,
@@ -225,8 +233,8 @@ func TestSamToFastqSeparateMateRunsLineUp(t *testing.T) {
 	in := writeSAM(t, coordSAM)
 	dir := t.TempDir()
 	r1, r2 := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq")
-	cmdtest.Run(t, InitCmd, "sam-tofastq", "--max-buffered", "1", "--R1", r1, in)
-	cmdtest.Run(t, InitCmd, "sam-tofastq", "--max-buffered", "1", "--R2", r2, in)
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--sort-mem", "1", "--R1", r1, in)
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--sort-mem", "1", "--R2", r2, in)
 	if a, b := names(fastqRecs(t, r1)), names(fastqRecs(t, r2)); !slices.Equal(a, b) || len(a) != 6 {
 		t.Errorf("separate runs out of step:\nR1 %v\nR2 %v", a, b)
 	}
@@ -247,25 +255,117 @@ func TestSamToFastaInterleaved(t *testing.T) {
 
 func TestSamToFastxPairingRefusals(t *testing.T) {
 	in := writeSAM(t, coordSAM)
-	dup := writeSAM(t, "@HD\tVN:1.6\n"+
-		"d\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n"+
-		"d\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n")
 	out := filepath.Join(t.TempDir(), "x.fq")
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"--R1", out, "--include-secondary", in}, "one record per mate"},
+		{[]string{"--R1", out, "--include-secondary", in}, "one record per read"},
+		{[]string{"--dedup", "--include-supplementary", in}, "one record per read"},
+		{[]string{"--dedup", "--interleaved", in}, "implied"},
+		{[]string{"--R1", out, "--sort-mem", "lots", in}, "--sort-mem"},
 		{[]string{"--R1", out, in, "other.fq"}, "drop the output argument"},
 		{[]string{"--R1", out, "--R2", out, in}, "same file"},
 		{[]string{"--R1", out, "--interleaved", in}, "cannot be combined with --R1/--R2"},
 		{[]string{"--singletons", out, in}, "--singletons needs"},
-		{[]string{"--interleaved", dup}, "more than one R1 record"},
 	} {
 		_, err := cmdtest.RunErr(InitCmd, append([]string{"sam-tofastq"}, tc.args...)...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: got error %v, want one mentioning %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+// Which record stands for a read, when there is more than one or no primary.
+// --sort-mem 1 puts every record in its own sort run, so the choice is made
+// across runs, as it would be for records far apart in a large file.
+func TestSamToFastqChoosesBestRecord(t *testing.T) {
+	in := writeSAM(t, "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n"+
+		// dup: R1 has two primary records; the first in the input wins.
+		"dup\t99\tchr1\t10\t60\t4M\t=\t20\t14\tAAAA\tIIII\n"+
+		"dup\t147\tchr1\t20\t60\t4M\t=\t10\t-14\tCCCC\tIIII\n"+
+		// nopri: R2 has no primary, only a secondary with a sequence.
+		"nopri\t67\tchr1\t30\t60\t4M\t=\t40\t0\tGGGG\tIIII\n"+
+		"nopri\t387\tchr1\t40\t0\t4M\t=\t30\t0\tTTTT\tIIII\n"+
+		// clip: R1's primary is hard-clipped; its whole secondary wins. Its
+		// secondary with SEQ * is skipped, and its supplementary never used.
+		"clip\t65\tchr1\t50\t60\t2H2M\t=\t60\t0\tGA\tII\n"+
+		"clip\t321\tchr1\t55\t0\t4M\t=\t60\t0\t*\t*\n"+
+		"clip\t2113\tchr1\t58\t60\t2M2H\t=\t60\t0\tAC\tII\n"+
+		"clip\t129\tchr1\t60\t60\t4M\t=\t50\t0\tCATG\tIIII\n"+
+		"clip\t321\tchr1\t70\t0\t4M\t=\t60\t0\tACGA\tJJJJ\n"+
+		"dup\t99\tchr1\t900\t60\t4M\t=\t20\t14\tAAAT\tIIII\n")
+	dir := t.TempDir()
+	r1, r2 := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq")
+	out := cmdtest.Run(t, InitCmd, "sam-tofastq", "--sort-mem", "1", "--tmpdir", dir, "--R1", r1, "--R2", r2, in)
+	if got, want := fastqRecs(t, r1), []string{"clip ACGA", "dup AAAA", "nopri GGGG"}; !slices.Equal(got, want) {
+		t.Errorf("R1 = %v, want %v", got, want)
+	}
+	if got, want := fastqRecs(t, r2), []string{"clip CATG", "dup GGGG", "nopri TTTT"}; !slices.Equal(got, want) {
+		t.Errorf("R2 = %v, want %v", got, want)
+	}
+	for _, msg := range []string{"1 record(s) with no sequence", "1 duplicate primary", "2 read(s) had no whole primary"} {
+		if !strings.Contains(out, msg) {
+			t.Errorf("stderr should report %q:\n%s", msg, out)
+		}
+	}
+}
+
+// Nanopore-length reads go through the sort runs intact, sequence and
+// quality, and a read larger than --sort-mem still sorts (one record a run).
+func TestSamToFastqLongReads(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10000000\n")
+	want := map[string]string{}
+	for i, n := range []int{10_000, 50_000, 250_000} {
+		seq := strings.Repeat("ACGTTGCA", n/8)
+		qual := strings.Repeat("5", n)
+		name := fmt.Sprintf("long%d", i)
+		// Every read twice: the second, a secondary, must lose to the first.
+		fmt.Fprintf(&b, "%s\t0\tchr1\t%d\t60\t%dM\t*\t0\t0\t%s\t%s\tRG:Z:x\n", name, 100+i, n, seq, qual)
+		fmt.Fprintf(&b, "%s\t256\tchr1\t%d\t0\t%dM\t*\t0\t0\t%s\t%s\n", name, 5000+i, n, seq, qual)
+		want[name] = seq
+	}
+	in := writeSAM(t, b.String())
+	out := filepath.Join(t.TempDir(), "out.fq")
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--dedup", "--write-tag", "RG", "--sort-mem", "64K", "--tmpdir", t.TempDir(), in, out)
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 12 {
+		t.Fatalf("want 3 records, got %d lines", len(lines))
+	}
+	for i := 0; i < 12; i += 4 {
+		name, _, _ := strings.Cut(strings.TrimPrefix(lines[i], "@"), " ")
+		name, _, _ = strings.Cut(name, "\t")
+		if lines[i+1] != want[name] || len(lines[i+3]) != len(want[name]) || !strings.Contains(lines[i], "RG:Z:x") {
+			t.Errorf("%s: read did not survive the sort (seq %d, qual %d bases)", name, len(lines[i+1]), len(lines[i+3]))
+		}
+	}
+}
+
+// Streaming output skips a record with no sequence rather than writing "*".
+func TestSamToFastqSkipsMissingSequence(t *testing.T) {
+	in := writeSAM(t, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"+
+		"a\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n"+
+		"a\t256\tchr1\t50\t0\t4M\t*\t0\t0\t*\t*\n")
+	got := cmdtest.Run(t, InitCmd, "sam-tofastq", "--include-secondary", in)
+	if !strings.HasPrefix(got, "@a\nACGT\n+\nIIII\n") || strings.Contains(got, "\n*\n") {
+		t.Errorf("SEQ * should be skipped:\n%s", got)
+	}
+}
+
+func TestSamToFastaDedup(t *testing.T) {
+	in := writeSAM(t, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"+
+		"b\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n"+
+		"a\t0\tchr1\t20\t60\t4M\t*\t0\t0\tCCCC\tIIII\n"+
+		"b\t0\tchr1\t30\t60\t4M\t*\t0\t0\tACGA\tIIII\n"+
+		"a\t256\tchr1\t40\t0\t4M\t*\t0\t0\tCCCC\tIIII\n")
+	got := cmdtest.Run(t, InitCmd, "sam-tofasta", "--dedup", in)
+	if want := ">a\nCCCC\n>b\nACGT\n"; !strings.HasPrefix(got, want) {
+		t.Errorf("--dedup:\n got %q\nwant prefix %q", got, want)
 	}
 }
 

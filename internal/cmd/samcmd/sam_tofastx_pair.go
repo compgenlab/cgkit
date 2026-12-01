@@ -2,22 +2,27 @@ package samcmd
 
 import (
 	"bufio"
+	"cmp"
+	"container/heap"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/compgenlab/cghts/htsio"
 )
 
-// fragment is one read, ready to write: its sequence and quality are already
-// back in the read's own orientation, and its comment already formatted.
+// fragment is one candidate record for a read, ready to write: its sequence
+// and quality are already back in the read's own orientation, and its comment
+// already formatted.
 type fragment struct {
 	name, comment, seq, qual string
 	mate                     byte // 1 or 2; 0 for a read that is not one of a pair
-	arrival                  int  // arrival order, so a spill keeps input order
+	secondary                bool // flag 0x100
+	clipped                  bool // hard-clipped: SEQ is only part of the read
+	arrival                  int64
 }
 
 // mateOf returns 1 for the first read of a pair, 2 for the second, and 0 for
@@ -36,281 +41,430 @@ func mateOf(flag int) byte {
 	return 0
 }
 
-// pairer matches the two reads of each pair from a single pass over an
-// alignment file, without needing it grouped by name.
-//
-// Reads wait in memory for their mate, keyed by name. In a coordinate-sorted
-// input each record says where its mate is (RNEXT/PNEXT), so only a read whose
-// mate is ahead on the same reference, within window bases, is held there;
-// one whose mate is on another reference or far away goes straight to disk
-// ("spills"), into one of spillParts files chosen by a hash of its name. A
-// read whose mate is already behind it, and not in memory, spills too, since
-// that mate either spilled or is missing. Memory is therefore bounded by
-// coverage × window rather than by the file, and only discordant pairs touch
-// disk. Without coordinate order there is no mate position to go on, so
-// every read waits in memory; a name-grouped input keeps that to a handful.
-//
-// Correctness does not depend on any of those guesses. When memory holds more
-// than maxBuffered reads, or the reference changes in sorted input, it is all
-// spilled, and at the end whatever is left spills too. Both mates of a pair
-// hash to the same spill file, so each file is paired on its own at the end.
-// A guess that is wrong costs a disk write, never a pair.
-//
-// Pairs are emitted when their second read arrives, then from the spill files
-// in order, so the output order depends only on the input: an --R1 run and an
-// --R2 run of the same input write their pairs in the same order.
-type pairer struct {
-	coordSorted bool
-	window      int
-	maxBuffered int
-
-	buf    map[string]*fragment
-	bufRef string
-	spill  *spillSet
-
-	pair   func(r1, r2 *fragment) error
-	single func(f *fragment) error
-
-	arrived                 int
-	pairs, singles, spilled int
-}
-
-func newPairer(coordSorted bool, window, maxBuffered int, tmpDir string, pair func(r1, r2 *fragment) error, single func(*fragment) error) *pairer {
-	return &pairer{
-		coordSorted: coordSorted,
-		window:      window,
-		maxBuffered: maxBuffered,
-		buf:         make(map[string]*fragment),
-		spill:       &spillSet{tmpDir: tmpDir},
-		pair:        pair,
-		single:      single,
+// compareFragments is the order records are grouped and chosen in: by name,
+// then mate, then best record first. Best is the record that is most surely
+// the read as sequenced: whole (not hard-clipped) before clipped, primary
+// before secondary, longer sequence before shorter, and finally the earlier
+// record in the input. The last key makes the order total, so the output is
+// a function of the input alone and an --R1 run and an --R2 run line up.
+func compareFragments(a, b *fragment) int {
+	if c := strings.Compare(a.name, b.name); c != 0 {
+		return c
 	}
-}
-
-func (p *pairer) emitPair(a, b *fragment) error {
-	p.pairs++
-	if a.mate == 1 {
-		return p.pair(a, b)
+	if c := cmp.Compare(a.mate, b.mate); c != 0 {
+		return c
 	}
-	return p.pair(b, a)
-}
-
-func (p *pairer) emitSingle(f *fragment) error {
-	p.singles++
-	return p.single(f)
-}
-
-// add takes the next record in input order.
-func (p *pairer) add(rec *htsio.SamRecord, f *fragment) error {
-	p.arrived++
-	f.arrival = p.arrived
-	if f.mate == 0 {
-		return p.emitSingle(f)
-	}
-	if m, ok := p.buf[f.name]; ok {
-		if m.mate == f.mate {
-			return duplicateMateError(f)
+	if a.clipped != b.clipped {
+		if a.clipped {
+			return 1
 		}
-		delete(p.buf, f.name)
-		return p.emitPair(m, f)
+		return -1
 	}
-
-	if p.coordSorted {
-		if rec.RefName != p.bufRef {
-			// Every read still waiting was expecting a mate on the reference
-			// just finished. It is not coming from memory any more.
-			if err := p.spillBuffer(); err != nil {
-				return err
-			}
-			p.bufRef = rec.RefName
+	if a.secondary != b.secondary {
+		if a.secondary {
+			return 1
 		}
-		if !mateAhead(rec, p.window) {
-			p.spilled++
-			return p.spill.add(f)
-		}
+		return -1
 	}
+	if c := cmp.Compare(len(b.seq), len(a.seq)); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.arrival, b.arrival)
+}
 
-	p.buf[f.name] = f
-	if len(p.buf) > p.maxBuffered {
-		return p.spillBuffer()
+// size approximates the memory a buffered fragment holds.
+func (f *fragment) size() int {
+	return len(f.name) + len(f.comment) + len(f.seq) + len(f.qual) + 96
+}
+
+// mergeFanIn is how many sorted runs one merge reads at a time. More runs than
+// this are merged in levels, which keeps open files well under common limits.
+// A variable so a test can force a multi-level merge.
+var mergeFanIn = 64
+
+// grouper collects every candidate record and hands them back grouped by read
+// name, best record first within each mate: an external merge sort. Records
+// fill memory up to memLimit bytes, are sorted and written to a run file, and
+// the runs are merged at the end. Nothing is decided about a read until all of
+// its records have been seen, so the choice is exact whatever the input order;
+// if everything fits in memory, no file is written at all.
+type grouper struct {
+	memLimit int
+	tmpDir   string
+
+	buf      []*fragment
+	bufBytes int
+	arrived  int64
+
+	dir  string
+	runs []string
+	next int // run file counter
+}
+
+func newGrouper(memLimit int, tmpDir string) *grouper {
+	return &grouper{memLimit: memLimit, tmpDir: tmpDir}
+}
+
+func (g *grouper) add(f *fragment) error {
+	g.arrived++
+	f.arrival = g.arrived
+	g.buf = append(g.buf, f)
+	g.bufBytes += f.size()
+	if g.bufBytes >= g.memLimit {
+		return g.flushRun()
 	}
 	return nil
 }
 
-// mateAhead reports whether rec's mate is on the same reference, at or after
-// it, and within window bases: close enough to wait for in memory. Both reads
-// of an unmapped pair have reference "*" and position 0, and come together at
-// the end of a sorted file, so they count as ahead.
-func mateAhead(rec *htsio.SamRecord, window int) bool {
-	sameRef := rec.RefNext == "=" || rec.RefNext == rec.RefName
-	return sameRef && rec.PosNext >= rec.Pos && rec.PosNext-rec.Pos <= window
-}
-
-// spillBuffer moves every read waiting in memory to the spill files, in the
-// order they arrived. Not in map order: that is random from run to run, and
-// it decides the order pairs and singles come out of the spill files, which
-// must not differ between an --R1 run and an --R2 run of the same input.
-func (p *pairer) spillBuffer() error {
-	waiting := make([]*fragment, 0, len(p.buf))
-	for _, f := range p.buf {
-		waiting = append(waiting, f)
-	}
-	slices.SortFunc(waiting, func(a, b *fragment) int { return a.arrival - b.arrival })
-	for _, f := range waiting {
-		p.spilled++
-		if err := p.spill.add(f); err != nil {
-			return err
+func (g *grouper) newRunPath() (string, error) {
+	if g.dir == "" {
+		dir, err := os.MkdirTemp(g.tmpDir, "cgkit-tofastx-")
+		if err != nil {
+			return "", fmt.Errorf("create sort directory: %w", err)
 		}
+		g.dir = dir
 	}
-	clear(p.buf)
-	return nil
+	g.next++
+	return filepath.Join(g.dir, fmt.Sprintf("run%06d.tsv", g.next)), nil
 }
 
-// finish spills what is still waiting, then pairs each spill file in turn.
-// A read whose mate never appeared (filtered out, or absent from the input)
-// is written as a single.
-func (p *pairer) finish() error {
-	defer p.spill.remove()
-	if err := p.spillBuffer(); err != nil {
+// flushRun sorts the buffer and writes it as a run.
+func (g *grouper) flushRun() error {
+	if len(g.buf) == 0 {
+		return nil
+	}
+	slices.SortFunc(g.buf, compareFragments)
+	path, err := g.newRunPath()
+	if err != nil {
 		return err
 	}
-	if err := p.spill.closeWriters(); err != nil {
+	if err := writeRun(path, slices.Values(g.buf)); err != nil {
 		return err
 	}
-	for _, path := range p.spill.paths {
-		if path == "" {
-			continue
+	g.runs = append(g.runs, path)
+	clear(g.buf)
+	g.buf = g.buf[:0]
+	g.bufBytes = 0
+	return nil
+}
+
+// remove deletes the run files. Safe to call more than once.
+func (g *grouper) remove() {
+	if g.dir != "" {
+		os.RemoveAll(g.dir)
+		g.dir = ""
+	}
+}
+
+// groups calls fn with every read's records, in name order, each group sorted
+// best-first within each mate. The slice is reused between calls.
+func (g *grouper) groups(fn func(group []*fragment) error) error {
+	defer g.remove()
+
+	var next func() (*fragment, error)
+	if len(g.runs) == 0 {
+		// Everything fit in memory: sort it there and touch no disk.
+		slices.SortFunc(g.buf, compareFragments)
+		i := 0
+		next = func() (*fragment, error) {
+			if i == len(g.buf) {
+				return nil, nil
+			}
+			i++
+			return g.buf[i-1], nil
 		}
-		if err := p.pairSpillFile(path); err != nil {
+	} else {
+		if err := g.flushRun(); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// pairSpillFile pairs one spill file in memory. Leftovers are written in the
-// order they were spilled, so the output stays a function of the input.
-func (p *pairer) pairSpillFile(path string) error {
-	fh, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("read spill file: %w", err)
-	}
-	defer fh.Close()
-
-	waiting := make(map[string]int)
-	var order []*fragment
-	sc := bufio.NewScanner(fh)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<30)
-	for sc.Scan() {
-		f, err := parseSpillLine(sc.Text())
-		if err != nil {
-			return fmt.Errorf("spill file %s: %w", path, err)
-		}
-		if i, ok := waiting[f.name]; ok {
-			m := order[i]
-			if m.mate == f.mate {
-				return duplicateMateError(f)
-			}
-			delete(waiting, f.name)
-			order[i] = nil
-			if err := p.emitPair(m, f); err != nil {
-				return err
-			}
-			continue
-		}
-		waiting[f.name] = len(order)
-		order = append(order, f)
-	}
-	if err := sc.Err(); err != nil {
-		return fmt.Errorf("read spill file: %w", err)
-	}
-	for _, f := range order {
-		if f != nil {
-			if err := p.emitSingle(f); err != nil {
+		for len(g.runs) > mergeFanIn {
+			if err := g.mergeLevel(); err != nil {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func duplicateMateError(f *fragment) error {
-	return fmt.Errorf("read %q has more than one R%d record; pairing needs one primary record per mate", f.name, f.mate)
-}
-
-// spillParts is the number of spill files. Pairing reads one into memory at
-// a time, so this divides the memory the final step needs.
-const spillParts = 256
-
-// spillSet is the hash-partitioned spill files, created on first use.
-type spillSet struct {
-	tmpDir string
-	dir    string
-	paths  [spillParts]string
-	files  [spillParts]*os.File
-	bufs   [spillParts]*bufio.Writer
-}
-
-func (s *spillSet) add(f *fragment) error {
-	h := fnv.New32a()
-	h.Write([]byte(f.name))
-	i := h.Sum32() % spillParts
-	if s.bufs[i] == nil {
-		if s.dir == "" {
-			dir, err := os.MkdirTemp(s.tmpDir, "cgkit-tofastx-")
-			if err != nil {
-				return fmt.Errorf("create spill directory: %w", err)
-			}
-			s.dir = dir
-		}
-		s.paths[i] = filepath.Join(s.dir, fmt.Sprintf("part%03d.tsv", i))
-		fh, err := os.Create(s.paths[i])
+		m, err := openMerge(g.runs)
 		if err != nil {
-			return fmt.Errorf("create spill file: %w", err)
+			return err
 		}
-		s.files[i] = fh
-		s.bufs[i] = bufio.NewWriterSize(fh, 64*1024)
+		defer m.close()
+		next = m.next
 	}
-	// Name, sequence and quality never contain a tab; the comment can (tags
-	// are tab-separated), so it goes last and the parser splits only 5 ways.
-	_, err := fmt.Fprintf(s.bufs[i], "%s\t%d\t%s\t%s\t%s\n", f.name, f.mate, f.seq, f.qual, f.comment)
+
+	var group []*fragment
+	for {
+		f, err := next()
+		if err != nil {
+			return err
+		}
+		if f == nil || (len(group) > 0 && f.name != group[0].name) {
+			if len(group) > 0 {
+				if err := fn(group); err != nil {
+					return err
+				}
+			}
+			clear(group)
+			group = group[:0]
+		}
+		if f == nil {
+			return nil
+		}
+		group = append(group, f)
+	}
+}
+
+// mergeLevel merges the runs mergeFanIn at a time into fewer, longer runs.
+func (g *grouper) mergeLevel() error {
+	var merged []string
+	for len(g.runs) > 0 {
+		n := min(mergeFanIn, len(g.runs))
+		batch := g.runs[:n]
+		g.runs = g.runs[n:]
+		m, err := openMerge(batch)
+		if err != nil {
+			return err
+		}
+		path, err := g.newRunPath()
+		if err != nil {
+			m.close()
+			return err
+		}
+		var readErr error
+		werr := writeRun(path, func(yield func(*fragment) bool) {
+			for {
+				f, err := m.next()
+				if err != nil {
+					readErr = err
+					return
+				}
+				if f == nil || !yield(f) {
+					return
+				}
+			}
+		})
+		m.close()
+		if readErr != nil {
+			return readErr
+		}
+		if werr != nil {
+			return werr
+		}
+		for _, p := range batch {
+			os.Remove(p)
+		}
+		merged = append(merged, path)
+	}
+	g.runs = merged
+	return nil
+}
+
+// Run files are one record per line. Name, sequence and quality never hold a
+// tab or newline; the comment can hold tabs (tags are tab-separated), so it
+// goes last and lines split at most 7 ways.
+func writeRun(path string, frags func(yield func(*fragment) bool)) error {
+	fh, err := os.Create(path)
 	if err != nil {
-		return fmt.Errorf("write spill file: %w", err)
+		return fmt.Errorf("create sort run: %w", err)
+	}
+	w := bufio.NewWriterSize(fh, 256*1024)
+	var werr error
+	for f := range frags {
+		var bits byte = '0'
+		if f.secondary {
+			bits |= 1
+		}
+		if f.clipped {
+			bits |= 2
+		}
+		w.WriteString(f.name)
+		w.WriteByte('\t')
+		w.WriteByte('0' + f.mate)
+		w.WriteByte('\t')
+		w.WriteByte(bits)
+		w.WriteByte('\t')
+		w.WriteString(strconv.FormatInt(f.arrival, 10))
+		w.WriteByte('\t')
+		w.WriteString(f.seq)
+		w.WriteByte('\t')
+		w.WriteString(f.qual)
+		w.WriteByte('\t')
+		w.WriteString(f.comment)
+		if _, werr = w.WriteString("\n"); werr != nil {
+			break
+		}
+	}
+	if werr == nil {
+		werr = w.Flush()
+	}
+	if cerr := fh.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return fmt.Errorf("write sort run: %w", werr)
 	}
 	return nil
 }
 
-func (s *spillSet) closeWriters() error {
-	for i, b := range s.bufs {
-		if b == nil {
+func parseRunLine(line string) (*fragment, error) {
+	p := strings.SplitN(line, "\t", 7)
+	if len(p) != 7 || len(p[1]) != 1 || len(p[2]) != 1 {
+		return nil, fmt.Errorf("malformed sort run line %q", line)
+	}
+	arrival, err := strconv.ParseInt(p[3], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("malformed sort run line %q", line)
+	}
+	bits := p[2][0] - '0'
+	return &fragment{
+		name: p[0], mate: p[1][0] - '0',
+		secondary: bits&1 != 0, clipped: bits&2 != 0,
+		arrival: arrival, seq: p[4], qual: p[5], comment: p[6],
+	}, nil
+}
+
+// runReader streams one run file.
+type runReader struct {
+	fh   *os.File
+	sc   *bufio.Scanner
+	head *fragment
+}
+
+func (r *runReader) advance() error {
+	if !r.sc.Scan() {
+		r.head = nil
+		if err := r.sc.Err(); err != nil {
+			return fmt.Errorf("read sort run: %w", err)
+		}
+		return nil
+	}
+	f, err := parseRunLine(r.sc.Text())
+	if err != nil {
+		return err
+	}
+	r.head = f
+	return nil
+}
+
+// merger is a k-way merge of sorted runs.
+type merger struct{ h runHeap }
+
+type runHeap []*runReader
+
+func (h runHeap) Len() int           { return len(h) }
+func (h runHeap) Less(i, j int) bool { return compareFragments(h[i].head, h[j].head) < 0 }
+func (h runHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *runHeap) Push(x any)        { *h = append(*h, x.(*runReader)) }
+func (h *runHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+func openMerge(paths []string) (*merger, error) {
+	m := &merger{}
+	for _, p := range paths {
+		fh, err := os.Open(p)
+		if err != nil {
+			m.close()
+			return nil, fmt.Errorf("open sort run: %w", err)
+		}
+		sc := bufio.NewScanner(fh)
+		// A long read's line holds its sequence and quality: allow up to 1 GB.
+		sc.Buffer(make([]byte, 0, 256*1024), 1<<30)
+		r := &runReader{fh: fh, sc: sc}
+		if err := r.advance(); err != nil {
+			fh.Close()
+			m.close()
+			return nil, err
+		}
+		if r.head == nil {
+			fh.Close()
 			continue
 		}
-		if err := b.Flush(); err != nil {
-			return fmt.Errorf("write spill file: %w", err)
-		}
-		if err := s.files[i].Close(); err != nil {
-			return fmt.Errorf("write spill file: %w", err)
-		}
-		s.bufs[i] = nil
+		m.h = append(m.h, r)
 	}
-	return nil
+	heap.Init(&m.h)
+	return m, nil
 }
 
-func (s *spillSet) remove() {
-	for i, f := range s.files {
-		if f != nil && s.bufs[i] != nil {
-			f.Close()
-		}
+// next returns the smallest remaining fragment, or nil when all runs are done.
+func (m *merger) next() (*fragment, error) {
+	if len(m.h) == 0 {
+		return nil, nil
 	}
-	if s.dir != "" {
-		os.RemoveAll(s.dir)
+	r := m.h[0]
+	f := r.head
+	if err := r.advance(); err != nil {
+		return nil, err
 	}
+	if r.head == nil {
+		r.fh.Close()
+		heap.Pop(&m.h)
+	} else {
+		heap.Fix(&m.h, 0)
+	}
+	return f, nil
 }
 
-func parseSpillLine(line string) (*fragment, error) {
-	parts := strings.SplitN(line, "\t", 5)
-	if len(parts) != 5 || (parts[1] != "1" && parts[1] != "2") {
-		return nil, fmt.Errorf("malformed line %q", line)
+func (m *merger) close() {
+	for _, r := range m.h {
+		r.fh.Close()
 	}
-	return &fragment{name: parts[0], mate: parts[1][0] - '0', seq: parts[2], qual: parts[3], comment: parts[4]}, nil
+	m.h = nil
+}
+
+// readChoice is what one read's group comes down to: the best record for each
+// mate (index 0 for an unpaired read), and how many records were passed over.
+type readChoice struct {
+	best       [3]*fragment
+	duplicates int // other whole primary records for a mate already chosen
+	fallbacks  int // mates written from a secondary or clipped record
+}
+
+// chooseRecords picks, from a group sorted by compareFragments, the first
+// (best) record of each mate. A whole primary record not chosen is a
+// duplicate. A secondary one not chosen is just an alternative alignment, and
+// a hard-clipped primary passed over for a whole record is only part of the
+// read; neither is a duplicate.
+func chooseRecords(group []*fragment) readChoice {
+	var c readChoice
+	for _, f := range group {
+		if c.best[f.mate] == nil {
+			c.best[f.mate] = f
+			if f.secondary || f.clipped {
+				c.fallbacks++
+			}
+			continue
+		}
+		if !f.secondary && !f.clipped {
+			c.duplicates++
+		}
+	}
+	return c
+}
+
+// parseByteSize parses a size such as 512M, 2G, 64K or a plain byte count.
+func parseByteSize(s string) (int, error) {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	t = strings.TrimSuffix(t, "B")
+	mult := 1
+	switch {
+	case strings.HasSuffix(t, "K"):
+		mult, t = 1<<10, t[:len(t)-1]
+	case strings.HasSuffix(t, "M"):
+		mult, t = 1<<20, t[:len(t)-1]
+	case strings.HasSuffix(t, "G"):
+		mult, t = 1<<30, t[:len(t)-1]
+	}
+	n, err := strconv.Atoi(t)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid size %q (want e.g. 512M, 2G)", s)
+	}
+	return n * mult, nil
+}
+
+// isHardClipped reports whether a record's CIGAR hard-clips the read, so its
+// SEQ is only part of what was sequenced.
+func isHardClipped(rec *htsio.SamRecord) bool {
+	return strings.ContainsRune(rec.Cigar, 'H')
 }
