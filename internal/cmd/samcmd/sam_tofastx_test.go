@@ -94,7 +94,7 @@ func writeSAM(t *testing.T, text string) string {
 
 // A secondary or supplementary alignment is another copy of a read already
 // written (a supplementary one usually a hard-clipped piece of it), so both
-// are excluded unless --flag-exclude says otherwise.
+// are excluded unless asked for.
 func TestSamToFastqSkipsSecondaryAndSupplementary(t *testing.T) {
 	in := writeSAM(t, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"+
 		"r\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n"+
@@ -103,8 +103,20 @@ func TestSamToFastqSkipsSecondaryAndSupplementary(t *testing.T) {
 	if got := cmdtest.Run(t, InitCmd, "sam-tofastq", in); got != "@r\nACGT\n+\nIIII\n" {
 		t.Errorf("default output should hold the primary alignment only:\n%q", got)
 	}
-	if got := cmdtest.Run(t, InitCmd, "sam-tofastq", "--flag-exclude", "0", in); strings.Count(got, "@r\n") != 3 {
-		t.Errorf("--flag-exclude 0 should keep all three records:\n%q", got)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--include-secondary"}, 2},
+		{[]string{"--include-supplementary"}, 2},
+		{[]string{"--include-secondary", "--include-supplementary"}, 3},
+		// --flag-exclude adds to the default rather than replacing it.
+		{[]string{"--include-secondary", "--flag-exclude", "0x100"}, 1},
+	} {
+		got := cmdtest.Run(t, InitCmd, append([]string{"sam-tofastq"}, append(tc.args, in)...)...)
+		if n := strings.Count(got, "@r\n"); n != tc.want {
+			t.Errorf("%v: %d records, want %d", tc.args, n, tc.want)
+		}
 	}
 }
 

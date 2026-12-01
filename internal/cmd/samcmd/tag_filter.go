@@ -153,16 +153,8 @@ type samReaderFlags struct {
 
 // register adds the common filtering flags to the command.
 func (f *samReaderFlags) register(cmd *cobra.Command) {
-	f.registerExcluding(cmd, 0)
-}
-
-// registerExcluding is register with a non-zero --flag-exclude default, for a
-// command whose output is wrong rather than merely larger when a flag class is
-// kept (sam-tofastq/-tofasta: a secondary or supplementary alignment is a
-// second copy, often a hard-clipped fragment, of a read already written).
-func (f *samReaderFlags) registerExcluding(cmd *cobra.Command, flagExclude int) {
 	cmd.Flags().IntVar(&f.flagRequired, "flag-required", 0, "Keep reads with all of these flag bits set")
-	cmd.Flags().IntVar(&f.flagExclude, "flag-exclude", flagExclude, "Exclude reads with any of these flag bits set")
+	cmd.Flags().IntVar(&f.flagExclude, "flag-exclude", 0, "Exclude reads with any of these flag bits set")
 	cmd.Flags().IntVar(&f.minMapQ, "min-mapq", 0, "Keep reads with mapping quality at or above this value")
 	cmd.Flags().StringVar(&f.region, "region", "", "Genomic region (chrom:start-end)")
 	cmd.Flags().StringVar(&f.ref, "ref", "", "Filter by reference name")

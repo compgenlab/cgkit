@@ -41,9 +41,11 @@ var samToFastqCmd = &cobra.Command{
 
 const samToFastxLongNotes = `
 
-Secondary and supplementary alignments (flag 0x900) are excluded by default:
-each is another copy of a read already written, and a supplementary one is
-usually hard-clipped to a fragment of it. --flag-exclude 0 keeps them.
+Only primary alignments are written by default, so each read appears once.
+A secondary alignment (flag 0x100) is an alternative placement of a read
+already written; a supplementary one (0x800) is another piece of a chimeric
+read, usually hard-clipped to that piece. --include-secondary and
+--include-supplementary write them too. --flag-exclude adds to this default.
 
 --R1 / --R2 write only the first / second read of each pair (flags 0x40 /
 0x80), one file per run, so a paired BAM becomes two FASTQ files:
@@ -62,6 +64,21 @@ type samToFastxOpts struct {
 	reader    samReaderFlags
 	writeTags []string
 	r1, r2    bool
+
+	includeSecondary, includeSupplementary bool
+}
+
+// flagExclude returns --flag-exclude plus the secondary/supplementary bits
+// not asked for with --include-*.
+func (o *samToFastxOpts) flagExclude() int {
+	ex := o.reader.flagExclude
+	if !o.includeSecondary {
+		ex |= 0x100
+	}
+	if !o.includeSupplementary {
+		ex |= 0x800
+	}
+	return ex
 }
 
 // mateFlag returns the SAM flag bit --R1/--R2 require (0 when neither is set).
@@ -135,6 +152,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		return err
 	}
 	hasTagFilters := len(tagFilters) > 0
+	opts.FlagFilter(o.flagExclude())
 	if mate := o.mateFlag(); mate != 0 {
 		opts.FlagRequired(o.reader.flagRequired | mate)
 	}
@@ -281,6 +299,8 @@ func init() {
 		f.BoolVar(&c.opts.r1, "R1", false, "Write only the first read of each pair (flag 0x40)")
 		f.BoolVar(&c.opts.r2, "R2", false, "Write only the second read of each pair (flag 0x80)")
 		c.cmd.MarkFlagsMutuallyExclusive("R1", "R2")
-		c.opts.reader.registerExcluding(c.cmd, 0x900)
+		f.BoolVar(&c.opts.includeSecondary, "include-secondary", false, "Also write secondary alignments (flag 0x100)")
+		f.BoolVar(&c.opts.includeSupplementary, "include-supplementary", false, "Also write supplementary alignments (flag 0x800)")
+		c.opts.reader.register(c.cmd)
 	}
 }
