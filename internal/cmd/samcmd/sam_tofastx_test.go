@@ -82,3 +82,79 @@ func TestSamToFastxNeedsAnInput(t *testing.T) {
 		}
 	}
 }
+
+func writeSAM(t *testing.T, text string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "in.sam")
+	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A secondary or supplementary alignment is another copy of a read already
+// written (a supplementary one usually a hard-clipped piece of it), so both
+// are excluded unless --flag-exclude says otherwise.
+func TestSamToFastqSkipsSecondaryAndSupplementary(t *testing.T) {
+	in := writeSAM(t, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"+
+		"r\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\n"+
+		"r\t256\tchr1\t50\t0\t4M\t*\t0\t0\tACGT\tIIII\n"+
+		"r\t2048\tchr1\t90\t60\t2H2M\t*\t0\t0\tGT\tII\n")
+	if got := cmdtest.Run(t, InitCmd, "sam-tofastq", in); got != "@r\nACGT\n+\nIIII\n" {
+		t.Errorf("default output should hold the primary alignment only:\n%q", got)
+	}
+	if got := cmdtest.Run(t, InitCmd, "sam-tofastq", "--flag-exclude", "0", in); strings.Count(got, "@r\n") != 3 {
+		t.Errorf("--flag-exclude 0 should keep all three records:\n%q", got)
+	}
+}
+
+const pairedSAM = "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:1000\n" +
+	"p1\t99\tchr1\t10\t60\t4M\t=\t100\t94\tACGT\tIIII\n" +
+	"p1\t147\tchr1\t100\t60\t4M\t=\t10\t-94\tAAAC\tJJJJ\n" +
+	"p2\t77\t*\t0\t0\t*\t*\t0\t0\tGGGG\tKKKK\n" +
+	"p2\t141\t*\t0\t0\t*\t*\t0\t0\tTTTT\tLLLL\n" +
+	"single\t0\tchr1\t300\t60\t4M\t*\t0\t0\tCCCC\tMMMM\n"
+
+func TestSamToFastxMateSelection(t *testing.T) {
+	in := writeSAM(t, pairedSAM)
+	if got, want := cmdtest.Run(t, InitCmd, "sam-tofastq", "--R1", in), "@p1\nACGT\n+\nIIII\n@p2\nGGGG\n+\nKKKK\n"; got != want {
+		t.Errorf("--R1:\n got %q\nwant %q", got, want)
+	}
+	// p1's R2 is reverse-strand: written back in the read's own orientation.
+	if got, want := cmdtest.Run(t, InitCmd, "sam-tofasta", "--R2", in), ">p1\nGTTT\n>p2\nTTTT\n"; got != want {
+		t.Errorf("--R2:\n got %q\nwant %q", got, want)
+	}
+	if _, err := cmdtest.RunErr(InitCmd, "sam-tofastq", "--R1", "--R2", in); err == nil {
+		t.Error("--R1 with --R2 was accepted")
+	}
+}
+
+// R1 and R2 files pair up only if both runs keep the same pairs in the same
+// order; these inputs and filters would break that silently.
+func TestSamToFastxMateSelectionRefusals(t *testing.T) {
+	named := writeSAM(t, pairedSAM)
+	coord := writeSAM(t, strings.Replace(pairedSAM, "SO:queryname", "SO:coordinate", 1))
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--R1", coord}, "coordinate-sorted"},
+		{[]string{"--R2", "--min-mapq", "20", named}, "--min-mapq"},
+		{[]string{"--R1", "--ref", "chr1", named}, "--ref"},
+		{[]string{"--R1", "--region", "chr1:1-100", named}, "--region"},
+	} {
+		_, err := cmdtest.RunErr(InitCmd, append([]string{"sam-tofastq"}, tc.args...)...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: got error %v, want one mentioning %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+// --region used to be registered and then ignored, returning every read.
+func TestSamToFastqRegion(t *testing.T) {
+	all := cmdtest.Run(t, InitCmd, "sam-tofastq", "testdata/test.bam")
+	sub := cmdtest.Run(t, InitCmd, "sam-tofastq", "--region", "chr1:1-1000", "testdata/test.bam")
+	if n, m := strings.Count(all, "\n+\n"), strings.Count(sub, "\n+\n"); m == 0 || m >= n {
+		t.Errorf("--region should select a non-empty subset: %d of %d reads", m, n)
+	}
+}

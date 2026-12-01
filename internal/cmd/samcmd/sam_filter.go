@@ -92,35 +92,12 @@ var samFilterCmd = &cobra.Command{
 		}
 		defer writer.Close()
 
-		// If a region is specified, use Query() to iterate the subset.
-		if regionStr := samFilterReaderFlags.queryRegion(); regionStr != "" {
-			ref, start, end, err := htsio.ParseRegion(regionStr)
-			if err != nil {
-				return err
-			}
-			if end < 0 {
-				end = 1<<30 - 1
-			}
-			records, err := reader.Query(ref, start, end)
-			if err != nil {
-				return fmt.Errorf("query %q: %w", regionStr, err)
-			}
-			for rec, err := range records {
-				if err != nil {
-					return err
-				}
-				if err := writer.Write(rec); err != nil {
-					return fmt.Errorf("write record: %w", err)
-				}
-			}
-			// Close, not just the deferred one: this is where the final flush and
-			// the BGZF EOF block are written, so it is where a full disk shows up.
-			// Discarding that error exits 0 having produced a truncated file.
-			return writer.Close()
+		// --region/--ref query the index; otherwise the whole file streams.
+		records, err := samFilterReaderFlags.records(reader)
+		if err != nil {
+			return err
 		}
-
-		// No region — stream all records.
-		for rec, err := range reader.Records() {
+		for rec, err := range records {
 			if err != nil {
 				return err
 			}
@@ -129,6 +106,9 @@ var samFilterCmd = &cobra.Command{
 			}
 		}
 
+		// Close, not just the deferred one: this is where the final flush and
+		// the BGZF EOF block are written, so it is where a full disk shows up.
+		// Discarding that error exits 0 having produced a truncated file.
 		return writer.Close()
 	},
 }
