@@ -146,38 +146,14 @@ func loadBedFeatures(path string, extend int) ([]*countFeature, []string, error)
 	return feats, header, nil
 }
 
-// gtfGene and gtfTx collect a GTF's rows into genes and transcripts. Keys
-// include the chromosome, as the cghts model's do, so a gene_id reused on
-// another contig stays a separate gene.
-type gtfGene struct {
-	ref, id, name, biotype, status string
-	strand                         bed.Strand
-	start, end                     int // first row's extent, widened by exons
-	txIDs                          []string
-	txSeen                         map[string]bool
-	exons                          []countBlock
-	txs                            []*gtfTx
-}
-
-type gtfTx struct {
-	gene         *gtfGene
-	id, name, tt string
-	exons        []countBlock
-}
-
-type gtfExon struct {
-	gene  *gtfGene
-	block countBlock
-	txIDs []string
-}
-
-// loadGtfFeatures builds features at one level from a GTF streamed row by row
-// (never as the full model, which is gigabytes for GENCODE). Coordinates in
-// the output are 0-based starts and exclusive ends, as in BED and as ngsutilsj
-// prints them.
+// loadGtfFeatures builds features at one level from cghts's gene structures
+// (gtf.LoadStructures: transcripts' merged exons, streamed gene by gene, never
+// the full model, which is gigabytes for GENCODE). Coordinates in the output
+// are 0-based starts and exclusive ends, as in BED and as ngsutilsj prints
+// them.
 //
-//   - gene: every exon of every transcript; columns as ngsutilsj bam-count
-//   - transcript: the transcript's exons
+//   - gene: the exons of all its transcripts; columns as ngsutilsj bam-count
+//   - transcript: its own exons, counted by compatibility (gtf Fits)
 //   - exon: each distinct exon of a gene, with the transcripts that carry it
 func loadGtfFeatures(path string, tags []string, level string, incompat bool) ([]*countFeature, []string, error) {
 	r, closeFn, err := openText(path)
@@ -185,98 +161,28 @@ func loadGtfFeatures(path string, tags []string, level string, incompat bool) ([
 		return nil, nil, err
 	}
 	defer closeFn()
-
-	var genes []*gtfGene
-	geneByKey := map[string]*gtfGene{}
-	var txs []*gtfTx
-	txByKey := map[string]*gtfTx{}
-	var exons []*gtfExon
-	exonByKey := map[string]*gtfExon{}
-	hasBiotype, hasStatus, hasTxName, hasTxType := false, false, false, false
-
-	err = gtf.ScanFeatures(r, tags, func(row gtf.Feature) error {
-		hasBiotype = hasBiotype || row.GeneType != ""
-		hasStatus = hasStatus || row.GeneStatus != ""
-		gkey := row.Ref + "\t" + row.GeneID
-		g := geneByKey[gkey]
-		if g == nil {
-			g = &gtfGene{ref: row.Ref, id: row.GeneID, name: row.GeneName, biotype: row.GeneType,
-				status: row.GeneStatus, strand: row.Strand, start: row.Start, end: row.End,
-				txSeen: map[string]bool{}}
-			geneByKey[gkey] = g
-			genes = append(genes, g)
-		} else {
-			// RefSeq puts gene_biotype on the gene row only; backfill as the
-			// cghts model does, whichever row comes first.
-			if g.biotype == "" {
-				g.biotype = row.GeneType
-			}
-			if g.status == "" {
-				g.status = row.GeneStatus
-			}
-			if g.name == "" {
-				g.name = row.GeneName
-			}
-		}
-		if row.Type != "exon" {
-			return nil
-		}
-		b := countBlock{row.Start, row.End}
-		g.start, g.end = min(g.start, b.start), max(g.end, b.end)
-		g.exons = append(g.exons, b)
-		if row.TranscriptID == "" {
-			return nil
-		}
-		if !g.txSeen[row.TranscriptID] {
-			g.txSeen[row.TranscriptID] = true
-			g.txIDs = append(g.txIDs, row.TranscriptID)
-		}
-		hasTxName = hasTxName || row.TranscriptName != ""
-		hasTxType = hasTxType || row.TranscriptType != ""
-		tkey := gkey + "\t" + row.TranscriptID
-		t := txByKey[tkey]
-		if t == nil {
-			t = &gtfTx{gene: g, id: row.TranscriptID, name: row.TranscriptName, tt: row.TranscriptType}
-			txByKey[tkey] = t
-			txs = append(txs, t)
-			g.txs = append(g.txs, t)
-		}
-		t.exons = append(t.exons, b)
-		if level == "exon" {
-			ekey := gkey + "\t" + strconv.Itoa(b.start) + "\t" + strconv.Itoa(b.end)
-			e := exonByKey[ekey]
-			if e == nil {
-				e = &gtfExon{gene: g, block: b}
-				exonByKey[ekey] = e
-				exons = append(exons, e)
-			}
-			if !slices.Contains(e.txIDs, row.TranscriptID) {
-				e.txIDs = append(e.txIDs, row.TranscriptID)
-			}
-		}
-		return nil
-	})
+	st, err := gtf.LoadStructures(r, tags)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
 
-	// The gene's descriptive columns, in ngsutilsj's order: biotype and status
+	// The gene's descriptive columns, in ngsutilsj's order: type and status
 	// only when the file carries them.
-	geneCols := func(g *gtfGene) []string {
-		out := []string{g.id, g.name}
-		if hasBiotype {
-			out = append(out, g.biotype)
+	geneCols := func(g *gtf.GeneStructure) []string {
+		out := []string{g.ID, g.Name}
+		if st.HasType {
+			out = append(out, g.Type)
 		}
-		if hasStatus {
-			out = append(out, g.status)
+		if st.HasStatus {
+			out = append(out, g.Status)
 		}
 		return out
 	}
 	geneHeader := []string{"gene_id", "gene_name"}
-	if hasBiotype {
+	if st.HasType {
 		geneHeader = append(geneHeader, "gene_type")
 	}
-	if hasStatus {
+	if st.HasStatus {
 		geneHeader = append(geneHeader, "gene_status")
 	}
 	loc := func(ref string, start, end int, s bed.Strand) []string {
@@ -287,56 +193,85 @@ func loadGtfFeatures(path string, tags []string, level string, incompat bool) ([
 		return []string{ref, strconv.Itoa(start), strconv.Itoa(end), str}
 	}
 	locHeader := []string{"chrom", "start", "end", "strand"}
+	txIDs := func(g *gtf.GeneStructure) []string {
+		ids := make([]string, len(g.Transcripts))
+		for i, t := range g.Transcripts {
+			ids[i] = t.ID
+		}
+		return ids
+	}
 
 	var feats []*countFeature
 	var header []string
 	switch level {
 	case "gene":
 		header = append(append(geneHeader, "transcript_ids"), locHeader...)
-		for _, g := range genes {
+		for _, g := range st.Genes {
 			// ngsutilsj lists a gene's transcripts from a HashMap.
-			fields := append(geneCols(g), strings.Join(javaHashOrder(g.txIDs), ","))
-			f := &countFeature{ref: g.ref, strand: g.strand, blocks: slices.Clone(g.exons),
-				fields: append(fields, loc(g.ref, g.start, g.end, g.strand)...), reportIncompat: incompat}
+			fields := append(geneCols(g), strings.Join(javaHashOrder(txIDs(g)), ","))
+			f := &countFeature{ref: g.Ref, strand: g.Strand, blocks: toBlocks(g.ExonUnion()),
+				fields: append(fields, loc(g.Ref, g.Start, g.End, g.Strand)...), reportIncompat: incompat}
 			f.finish()
 			if incompat {
-				for _, t := range g.txs {
-					f.txs = append(f.txs, newTxModel(t.exons, nil))
+				for _, t := range g.Transcripts {
+					f.txs = append(f.txs, &txModel{tx: t})
 				}
 			}
 			feats = append(feats, f)
 		}
 	case "transcript":
 		header = []string{"transcript_id"}
-		if hasTxName {
+		if st.HasTxName {
 			header = append(header, "transcript_name")
 		}
-		if hasTxType {
+		if st.HasTxType {
 			header = append(header, "transcript_type")
 		}
 		header = append(append(header, geneHeader...), locHeader...)
-		for _, t := range txs {
-			f := &countFeature{ref: t.gene.ref, strand: t.gene.strand, blocks: t.exons, byCompat: true}
-			f.finish()
-			f.txs = []*txModel{newTxModel(f.blocks, f)}
-			fields := []string{t.id}
-			if hasTxName {
-				fields = append(fields, t.name)
+		for _, g := range st.Genes {
+			for _, t := range g.Transcripts {
+				f := &countFeature{ref: g.Ref, strand: g.Strand, blocks: toBlocks(t.Exons), byCompat: true}
+				f.finish()
+				f.txs = []*txModel{{tx: t, feat: f}}
+				fields := []string{t.ID}
+				if st.HasTxName {
+					fields = append(fields, t.Name)
+				}
+				if st.HasTxType {
+					fields = append(fields, t.Type)
+				}
+				f.fields = append(append(fields, geneCols(g)...), loc(f.ref, f.start, f.end, f.strand)...)
+				feats = append(feats, f)
 			}
-			if hasTxType {
-				fields = append(fields, t.tt)
-			}
-			f.fields = append(append(fields, geneCols(t.gene)...), loc(f.ref, f.start, f.end, f.strand)...)
-			feats = append(feats, f)
 		}
 	case "exon":
 		header = append(append(geneHeader, "transcript_ids"), locHeader...)
-		for _, e := range exons {
-			f := &countFeature{ref: e.gene.ref, strand: e.gene.strand, blocks: []countBlock{e.block}}
-			f.finish()
-			fields := append(geneCols(e.gene), strings.Join(e.txIDs, ","))
-			f.fields = append(fields, loc(f.ref, f.start, f.end, f.strand)...)
-			feats = append(feats, f)
+		for _, g := range st.Genes {
+			// Each distinct exon, in position order, with its transcripts in
+			// the order the file lists them.
+			byExon := map[gtf.Interval][]string{}
+			var exons []gtf.Interval
+			for _, t := range g.Transcripts {
+				for _, e := range t.Exons {
+					if byExon[e] == nil {
+						exons = append(exons, e)
+					}
+					byExon[e] = append(byExon[e], t.ID)
+				}
+			}
+			slices.SortFunc(exons, func(a, b gtf.Interval) int {
+				if a.Start != b.Start {
+					return a.Start - b.Start
+				}
+				return a.End - b.End
+			})
+			for _, e := range exons {
+				f := &countFeature{ref: g.Ref, strand: g.Strand, blocks: []countBlock{{e.Start, e.End}}}
+				f.finish()
+				fields := append(geneCols(g), strings.Join(byExon[e], ","))
+				f.fields = append(fields, loc(f.ref, f.start, f.end, f.strand)...)
+				feats = append(feats, f)
+			}
 		}
 	default:
 		return nil, nil, fmt.Errorf("--level must be gene, transcript or exon, not %q", level)
@@ -344,11 +279,20 @@ func loadGtfFeatures(path string, tags []string, level string, incompat bool) ([
 	return feats, header, nil
 }
 
-// newTxModel builds a transcript's structure from its exons (sorted and
-// merged, so two exons that abut are one: a zero-length intron cannot be
-// skipped).
+func toBlocks(xs []gtf.Interval) []countBlock {
+	out := make([]countBlock, len(xs))
+	for i, x := range xs {
+		out[i] = countBlock{x.Start, x.End}
+	}
+	return out
+}
+
+// newTxModel builds a transcript from exon intervals, for tests and callers
+// that do not come through a GTF.
 func newTxModel(exons []countBlock, owner *countFeature) *txModel {
-	f := &countFeature{blocks: slices.Clone(exons)}
-	f.finish()
-	return &txModel{exons: f.blocks, feat: owner}
+	ivs := make([]gtf.Interval, len(exons))
+	for i, e := range exons {
+		ivs[i] = gtf.Interval{Start: e.start, End: e.end}
+	}
+	return &txModel{tx: &gtf.TranscriptStructure{Exons: gtf.MergeIntervals(ivs)}, feat: owner}
 }

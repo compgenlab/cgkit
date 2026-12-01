@@ -3,7 +3,7 @@ module github.com/compgenlab/cgkit
 go 1.24.9
 
 require (
-	github.com/compgenlab/cghts v0.12.15-0.20261201174248-7cb27c2752f7
+	github.com/compgenlab/cghts v0.12.15-0.20261201202853-e91c98e73606
 	github.com/spf13/cobra v1.8.0
 	github.com/spf13/pflag v1.0.5
 )

@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/compgenlab/cghts/bed"
+	"github.com/compgenlab/cghts/gtf"
 	"github.com/compgenlab/cghts/htsio"
 )
 
@@ -18,12 +19,11 @@ const (
 	libRF         = "RF" // read 1 opposite it (dUTP, Illumina TruSeq stranded)
 )
 
-// txModel is one transcript's structure, for deciding whether a fragment could
-// have come from it: its exons, sorted and non-overlapping, with the introns
-// being the gaps between consecutive ones.
+// txModel is one transcript, for deciding whether a fragment could have come
+// from it (cghts gtf.TranscriptStructure.Fits), and the row it counts on.
 type txModel struct {
-	exons []countBlock
-	feat  *countFeature // the row it counts on (--level transcript), else nil
+	tx   *gtf.TranscriptStructure
+	feat *countFeature // the row it counts on (--level transcript), else nil
 }
 
 // countEngine assigns the fragments of a coordinate-sorted alignment stream to
@@ -171,40 +171,16 @@ func (e *countEngine) fragmentStrand(rec *htsio.SamRecord) bed.Strand {
 	return bed.StrandPlus
 }
 
-// readLayout is a read's alignment cut two ways: blocks are the bases aligned
-// to the reference (M, =, X), for the overlap rule; segments are the spans
-// between intron skips (N), deletions included, for compatibility.
-func readLayout(rec *htsio.SamRecord) (blocks, segments []countBlock) {
-	ops, err := htsio.ParseCigar(rec.Cigar)
-	if err != nil {
-		return nil, nil
+// readLayout is a read's alignment cut two ways, by cghts htsio: blocks are
+// the bases aligned to the reference (M, =, X), for the overlap rule;
+// segments are the spans between intron skips (N), deletions included, for
+// compatibility.
+func readLayout(rec *htsio.SamRecord) (blocks []countBlock, segments []gtf.Interval) {
+	for _, b := range rec.AlignedBlocks() {
+		blocks = append(blocks, countBlock{b.Start, b.End})
 	}
-	pos := rec.AlignStart()
-	segStart := -1
-	for _, op := range ops {
-		switch op.Op {
-		case 'M', '=', 'X', 'D':
-			if op.Op != 'D' {
-				if n := len(blocks); n > 0 && blocks[n-1].end == pos {
-					blocks[n-1].end += op.Len
-				} else {
-					blocks = append(blocks, countBlock{pos, pos + op.Len})
-				}
-			}
-			if segStart < 0 {
-				segStart = pos
-			}
-			pos += op.Len
-		case 'N':
-			if segStart >= 0 {
-				segments = append(segments, countBlock{segStart, pos})
-				segStart = -1
-			}
-			pos += op.Len
-		}
-	}
-	if segStart >= 0 {
-		segments = append(segments, countBlock{segStart, pos})
+	for _, sg := range rec.SplicedSegments() {
+		segments = append(segments, gtf.Interval{Start: sg.Start, End: sg.End})
 	}
 	return blocks, segments
 }
@@ -213,33 +189,6 @@ func readLayout(rec *htsio.SamRecord) (blocks, segments []countBlock) {
 func alignedBlocks(rec *htsio.SamRecord) []countBlock {
 	b, _ := readLayout(rec)
 	return b
-}
-
-// compatible reports whether a read could have come from transcript t: each
-// of its segments lies within a single exon, and each intron skip between two
-// segments is exactly one of t's introns -- from the end of one exon to the
-// start of the next. A base in an intron (retained-intron evidence), a skip
-// t does not have, or a skipped exon all rule t out. Soft clips and
-// insertions occupy no reference and are not judged.
-func compatible(t *txModel, segments []countBlock) bool {
-	prev := -1
-	for k, s := range segments {
-		// The exon holding the segment's first base.
-		j, _ := slices.BinarySearchFunc(t.exons, s.start, func(b countBlock, p int) int {
-			if b.end <= p {
-				return -1
-			}
-			return 1
-		})
-		if j == len(t.exons) || t.exons[j].start > s.start || s.end > t.exons[j].end {
-			return false
-		}
-		if k > 0 && (j != prev+1 || segments[k-1].end != t.exons[prev].end || s.start != t.exons[j].start) {
-			return false
-		}
-		prev = j
-	}
-	return len(segments) > 0
 }
 
 func (e *countEngine) add(rec *htsio.SamRecord) {
@@ -338,7 +287,7 @@ func (e *countEngine) finish(ev *fragmentEval) {
 
 // evaluate examines one read against the active features: the overlap hits
 // and, among the transcripts of the features it touches, those it fits.
-func (e *countEngine) evaluate(rec *htsio.SamRecord, blocks, segments []countBlock) *fragmentEval {
+func (e *countEngine) evaluate(rec *htsio.SamRecord, blocks []countBlock, segments []gtf.Interval) *fragmentEval {
 	rs, re := blocks[0].start, blocks[len(blocks)-1].end
 
 	// Reads arrive by start, so a feature ending at or before this one's
@@ -381,7 +330,7 @@ func (e *countEngine) evaluate(rec *htsio.SamRecord, blocks, segments []countBlo
 		}
 		ev.hits = append(ev.hits, f)
 		for _, t := range f.txs {
-			if compatible(t, segments) {
+			if t.tx.Fits(segments) {
 				ev.compat = append(ev.compat, t)
 			}
 		}
