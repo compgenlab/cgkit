@@ -100,6 +100,7 @@ out.bed` cannot proceed with help text as its input.
 | `sam-stats` | Summary statistics for a SAM/BAM/CRAM file (drop-in for ngsutilsj `bam-stats`, including `--gtf`) |
 | `sam-tofasta` | Convert SAM/BAM/CRAM reads to FASTA |
 | `sam-tofastq` | Convert SAM/BAM/CRAM reads to FASTQ |
+| `sam-count` | Count fragments per BED region or per GTF gene, transcript or exon, with optional FPKM and TPM; several BAMs give one samples-as-columns matrix (port of ngsutilsj `bam-count`) |
 | `sam-vcfcount` | Count reference and alternate reads for each VCF variant in a SAM/BAM/CRAM |
 
 ### Sequence
