@@ -76,6 +76,11 @@ output, stdout included.
   sam-tofastq in.bam --R1 reads_R1.fastq.gz --R2 reads_R2.fastq.gz
   sam-tofastq --interleaved in.bam | bwa mem -p ref.fa -`
 
+// sortMemHelp explains --sort-mem in reads. A buffered record costs about its
+// name, sequence, quality and comment plus 96 bytes (fragment.size); 768M is
+// samtools sort's default.
+const sortMemHelp = "768M holds about 1.8 million 150 bp reads or 40,000 10 kb reads (process peak is about 1.5-2x this)"
+
 // samToFastxOpts holds one command's flags; sam-tofasta and sam-tofastq each
 // have their own, since cobra binds a flag to a variable per command.
 type samToFastxOpts struct {
@@ -514,7 +519,7 @@ func init() {
 		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
 		f.BoolVar(&o.gz, "gz", false, "Gzip-compress every output, stdout included (a name ending in .gz always is)")
 		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
-		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk (process peak is about 1.5-2x this)")
+		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+sortMemHelp)
 		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 		o.reader.register(c.cmd)
 	}
