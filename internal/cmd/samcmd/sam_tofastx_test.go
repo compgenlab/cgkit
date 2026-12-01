@@ -1,7 +1,10 @@
 package samcmd
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -375,5 +378,109 @@ func TestSamToFastqRegion(t *testing.T) {
 	sub := cmdtest.Run(t, InitCmd, "sam-tofastq", "--region", "chr1:1-1000", "testdata/test.bam")
 	if n, m := strings.Count(all, "\n+\n"), strings.Count(sub, "\n+\n"); m == 0 || m >= n {
 		t.Errorf("--region should select a non-empty subset: %d of %d reads", m, n)
+	}
+}
+
+func isGzip(b []byte) bool { return len(b) > 2 && b[0] == 0x1f && b[1] == 0x8b }
+
+// Output is compressed when its name ends in .gz, or for any output, stdout
+// included, with --gz; and only then.
+func TestSamToFastqGzipOutput(t *testing.T) {
+	in := tofastxInput(t)
+	dir := t.TempDir()
+	read := func(p string) []byte {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	gunzip := func(b []byte) string {
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	want := "@fwd\nACGT\n+\nIIII\n@rev\nGTTT\n+\nJJJJ\n"
+
+	for _, tc := range []struct {
+		name string
+		gz   bool
+		args []string
+	}{
+		{"plain.fq", false, nil},
+		{"named.fq.gz", true, nil},
+		{"flagged.fq", true, []string{"--gz"}},
+		{"both.fq.gz", true, []string{"--gz"}}, // not compressed twice
+	} {
+		p := filepath.Join(dir, tc.name)
+		cmdtest.Run(t, InitCmd, append(append([]string{"sam-tofastq"}, tc.args...), in, p)...)
+		b := read(p)
+		if isGzip(b) != tc.gz {
+			t.Errorf("%s %v: gzip = %v, want %v", tc.name, tc.args, isGzip(b), tc.gz)
+			continue
+		}
+		got := string(b)
+		if tc.gz {
+			got = gunzip(b)
+		}
+		if got != want {
+			t.Errorf("%s %v: content %q, want %q", tc.name, tc.args, got, want)
+		}
+	}
+
+	if out := []byte(cmdtest.Run(t, InitCmd, "sam-tofastq", "--gz", in)); !isGzip(out) || gunzip(out) != want {
+		t.Errorf("--gz to stdout should be gzip of the reads")
+	}
+
+	// Pairing writes every output through the same path.
+	r1, r2, se := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq.gz"), filepath.Join(dir, "se.fq")
+	cmdtest.Run(t, InitCmd, "sam-tofastq", "--gz", "--R1", r1, "--R2", r2, "--singletons", se, writeSAM(t, coordSAM))
+	for _, p := range []string{r1, r2, se} {
+		if !isGzip(read(p)) {
+			t.Errorf("%s: --gz output not compressed", filepath.Base(p))
+		}
+	}
+}
+
+// Sort runs are always gzip-compressed, and read back exactly, a long read's
+// line and a comment with tabs included.
+func TestSortRunsAreCompressed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.tsv.gz")
+	frags := []*fragment{
+		{name: "a", mate: 1, arrival: 1, seq: strings.Repeat("ACGT", 50_000), qual: strings.Repeat("5", 200_000), comment: "RG:Z:x\tBC:Z:AC"},
+		{name: "a", mate: 2, secondary: true, clipped: true, arrival: 2, seq: "GG", qual: "II"},
+	}
+	if err := writeRun(path, slices.Values(frags)); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isGzip(b) {
+		t.Fatal("sort run is not gzip-compressed")
+	}
+	if len(b) > 200_000 {
+		t.Errorf("sort run is %d bytes for 400 kb of repetitive text; not compressed", len(b))
+	}
+	m, err := openMerge([]string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	for _, want := range frags {
+		got, err := m.next()
+		if err != nil || got == nil || *got != *want {
+			t.Fatalf("read back %+v, %v; want %+v", got, err, want)
+		}
+	}
+	if got, _ := m.next(); got != nil {
+		t.Errorf("extra record %+v", got)
 	}
 }

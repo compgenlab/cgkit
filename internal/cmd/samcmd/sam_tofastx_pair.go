@@ -3,6 +3,7 @@ package samcmd
 import (
 	"bufio"
 	"cmp"
+	"compress/gzip"
 	"container/heap"
 	"fmt"
 	"os"
@@ -125,7 +126,7 @@ func (g *grouper) newRunPath() (string, error) {
 		g.dir = dir
 	}
 	g.next++
-	return filepath.Join(g.dir, fmt.Sprintf("run%06d.tsv", g.next)), nil
+	return filepath.Join(g.dir, fmt.Sprintf("run%06d.tsv.gz", g.next)), nil
 }
 
 // flushRun sorts the buffer and writes it as a run.
@@ -257,15 +258,23 @@ func (g *grouper) mergeLevel() error {
 	return nil
 }
 
-// Run files are one record per line. Name, sequence and quality never hold a
-// tab or newline; the comment can hold tabs (tags are tab-separated), so it
-// goes last and lines split at most 7 ways.
+// Run files are gzip-compressed, one record per line. Name, sequence and
+// quality never hold a tab or newline; the comment can hold tabs (tags are
+// tab-separated), so it goes last and lines split at most 7 ways. Every
+// record spilled is written once per merge level, so the runs are always
+// compressed, at the fastest level: sequence and quality shrink by 3-4x for
+// little CPU next to decoding the BAM.
 func writeRun(path string, frags func(yield func(*fragment) bool)) error {
 	fh, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("create sort run: %w", err)
 	}
-	w := bufio.NewWriterSize(fh, 256*1024)
+	gz, err := gzip.NewWriterLevel(fh, gzip.BestSpeed)
+	if err != nil {
+		fh.Close()
+		return fmt.Errorf("create sort run: %w", err)
+	}
+	w := bufio.NewWriterSize(gz, 256*1024)
 	var werr error
 	for f := range frags {
 		var bits byte = '0'
@@ -294,6 +303,9 @@ func writeRun(path string, frags func(yield func(*fragment) bool)) error {
 	}
 	if werr == nil {
 		werr = w.Flush()
+	}
+	if cerr := gz.Close(); werr == nil {
+		werr = cerr
 	}
 	if cerr := fh.Close(); werr == nil {
 		werr = cerr
@@ -324,6 +336,7 @@ func parseRunLine(line string) (*fragment, error) {
 // runReader streams one run file.
 type runReader struct {
 	fh   *os.File
+	gz   *gzip.Reader
 	sc   *bufio.Scanner
 	head *fragment
 }
@@ -368,10 +381,16 @@ func openMerge(paths []string) (*merger, error) {
 			m.close()
 			return nil, fmt.Errorf("open sort run: %w", err)
 		}
-		sc := bufio.NewScanner(fh)
+		gz, err := gzip.NewReader(bufio.NewReaderSize(fh, 256*1024))
+		if err != nil {
+			fh.Close()
+			m.close()
+			return nil, fmt.Errorf("open sort run: %w", err)
+		}
+		sc := bufio.NewScanner(gz)
 		// A long read's line holds its sequence and quality: allow up to 1 GB.
 		sc.Buffer(make([]byte, 0, 256*1024), 1<<30)
-		r := &runReader{fh: fh, sc: sc}
+		r := &runReader{fh: fh, gz: gz, sc: sc}
 		if err := r.advance(); err != nil {
 			fh.Close()
 			m.close()

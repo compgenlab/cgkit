@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"strings"
 
+	"compress/gzip"
 	"github.com/compgenlab/cghts/htsio"
 	_ "github.com/compgenlab/cghts/htsio/bam"
 	_ "github.com/compgenlab/cghts/htsio/cram"
 	_ "github.com/compgenlab/cghts/htsio/sam"
 	"io"
+	"os"
 
 	"github.com/compgenlab/cghts/seqio"
 	"github.com/compgenlab/cghts/support/sequtils"
@@ -65,7 +67,11 @@ whose partner is absent (filtered out, or not in the input), and a read that
 is not paired, go to --singletons FILE, or are dropped with a count on stderr.
 Output is in read-name order; it depends only on the input, so --R1 and --R2
 may also be given in separate runs and still line up. Read names are written
-unchanged, without /1 or /2.
+unchanged, without /1 or /2. The sort's temporary files are always
+gzip-compressed.
+
+An output whose name ends in .gz is gzip-compressed; --gz compresses every
+output, stdout included.
 
   sam-tofastq in.bam --R1 reads_R1.fastq.gz --R2 reads_R2.fastq.gz
   sam-tofastq --interleaved in.bam | bwa mem -p ref.fa -`
@@ -79,7 +85,7 @@ type samToFastxOpts struct {
 	includeSecondary, includeSupplementary bool
 
 	r1Path, r2Path, singlesPath string
-	interleaved, dedup          bool
+	interleaved, dedup, gz      bool
 	sortMem, tmpDir             string
 }
 
@@ -131,10 +137,14 @@ func (o *samToFastxOpts) checkModes(args []string) error {
 	return nil
 }
 
-// fxWriter writes fragments as FASTA or FASTQ.
+// fxWriter writes fragments as FASTA or FASTQ. gz and file are set only
+// when --gz compresses an output whose name does not already ask for it;
+// seqio handles a ".gz" name itself.
 type fxWriter struct {
-	fa *seqio.FastaWriter
-	fq *seqio.FastqWriter
+	fa   *seqio.FastaWriter
+	fq   *seqio.FastqWriter
+	gz   *gzip.Writer
+	file *os.File
 }
 
 func (w *fxWriter) write(f *fragment) error {
@@ -151,37 +161,74 @@ func (w *fxWriter) write(f *fragment) error {
 }
 
 // close flushes the output and writes any gzip trailer, so its error is the
-// one that says whether the file is whole.
+// one that says whether the file is whole. Safe to call more than once.
 func (w *fxWriter) close() error {
-	if w.fq != nil {
-		return w.fq.Close()
+	var err error
+	switch {
+	case w.fq != nil:
+		err = w.fq.Close()
+	case w.fa != nil:
+		err = w.fa.Close()
 	}
-	return w.fa.Close()
+	w.fq, w.fa = nil, nil
+	if w.gz != nil {
+		if cerr := w.gz.Close(); err == nil {
+			err = cerr
+		}
+		w.gz = nil
+	}
+	if w.file != nil {
+		if cerr := w.file.Close(); err == nil {
+			err = cerr
+		}
+		w.file = nil
+	}
+	return err
 }
 
-// openFx opens path for writing, or stdout for "" or "-".
-func openFx(stdout io.Writer, what, path string, fastq bool) (*fxWriter, error) {
-	if path == "" || path == "-" {
-		if fastq {
-			return &fxWriter{fq: seqio.NewFastqWriter(stdout)}, nil
+// openFx opens path for writing, or stdout for "" or "-". A name ending in
+// ".gz" is gzip-compressed; so is anything else when gz is set.
+func openFx(stdout io.Writer, what, path string, fastq, gz bool) (*fxWriter, error) {
+	toStdout := path == "" || path == "-"
+	if !toStdout {
+		if err := locator.CheckLocalOutput(what, path); err != nil {
+			return nil, err
 		}
-		return &fxWriter{fa: seqio.NewFastaWriter(stdout)}, nil
 	}
-	if err := locator.CheckLocalOutput(what, path); err != nil {
-		return nil, err
-	}
-	if fastq {
-		w, err := seqio.OpenFastqWriter(path)
+	if !toStdout && (!gz || strings.HasSuffix(path, ".gz")) {
+		if fastq {
+			w, err := seqio.OpenFastqWriter(path)
+			if err != nil {
+				return nil, fmt.Errorf("open %s: %w", what, err)
+			}
+			return &fxWriter{fq: w}, nil
+		}
+		w, err := seqio.OpenFastaWriter(path)
 		if err != nil {
 			return nil, fmt.Errorf("open %s: %w", what, err)
 		}
-		return &fxWriter{fq: w}, nil
+		return &fxWriter{fa: w}, nil
 	}
-	w, err := seqio.OpenFastaWriter(path)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", what, err)
+
+	fw := &fxWriter{}
+	out := stdout
+	if !toStdout {
+		fh, err := os.Create(path)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", what, err)
+		}
+		fw.file, out = fh, fh
 	}
-	return &fxWriter{fa: w}, nil
+	if gz {
+		fw.gz = gzip.NewWriter(out)
+		out = fw.gz
+	}
+	if fastq {
+		fw.fq = seqio.NewFastqWriter(out)
+	} else {
+		fw.fa = seqio.NewFastaWriter(out)
+	}
+	return fw, nil
 }
 
 // hasSequence reports whether a record carries the read's bases. Aligners
@@ -245,7 +292,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	// one returned: a close is where a full disk shows up.
 	var writers []*fxWriter
 	open := func(what, path string) (*fxWriter, error) {
-		w, err := openFx(cmd.OutOrStdout(), what, path, fastq)
+		w, err := openFx(cmd.OutOrStdout(), what, path, fastq, o.gz)
 		if err == nil {
 			writers = append(writers, w)
 		}
@@ -465,6 +512,7 @@ func init() {
 		f.StringVar(&o.r2Path, "R2", "", "Write the second read of each pair to this file")
 		f.BoolVar(&o.interleaved, "interleaved", false, "Write each pair as R1 then R2 to the one output")
 		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
+		f.BoolVar(&o.gz, "gz", false, "Gzip-compress every output, stdout included (a name ending in .gz always is)")
 		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
 		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk (process peak is about 1.5-2x this)")
 		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
