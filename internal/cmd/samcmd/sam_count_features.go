@@ -29,6 +29,16 @@ type countFeature struct {
 	start, end int // extent of blocks
 	length     int // bases covered by blocks (overlaps counted once)
 	count      int64
+
+	// Transcript structure, for the compatibility rule. A transcript row
+	// holds itself and counts by compatibility (byCompat); a gene row holds
+	// its transcripts when --incompatible asks which of its fragments fit
+	// none of them.
+	txs            []*txModel
+	byCompat       bool
+	reportIncompat bool
+	unique         int64 // fragments compatible with this transcript alone
+	incompatible   int64 // fragments counted for this gene that fit none of its transcripts
 }
 
 // finish sorts and merges the blocks and sets the extent and length. Merging
@@ -146,6 +156,7 @@ type gtfGene struct {
 	txIDs                          []string
 	txSeen                         map[string]bool
 	exons                          []countBlock
+	txs                            []*gtfTx
 }
 
 type gtfTx struct {
@@ -168,7 +179,7 @@ type gtfExon struct {
 //   - gene: every exon of every transcript; columns as ngsutilsj bam-count
 //   - transcript: the transcript's exons
 //   - exon: each distinct exon of a gene, with the transcripts that carry it
-func loadGtfFeatures(path string, tags []string, level string) ([]*countFeature, []string, error) {
+func loadGtfFeatures(path string, tags []string, level string, incompat bool) ([]*countFeature, []string, error) {
 	r, closeFn, err := openText(path)
 	if err != nil {
 		return nil, nil, err
@@ -220,19 +231,18 @@ func loadGtfFeatures(path string, tags []string, level string) ([]*countFeature,
 			g.txSeen[row.TranscriptID] = true
 			g.txIDs = append(g.txIDs, row.TranscriptID)
 		}
-		switch level {
-		case "transcript":
-			hasTxName = hasTxName || row.TranscriptName != ""
-			hasTxType = hasTxType || row.TranscriptType != ""
-			tkey := gkey + "\t" + row.TranscriptID
-			t := txByKey[tkey]
-			if t == nil {
-				t = &gtfTx{gene: g, id: row.TranscriptID, name: row.TranscriptName, tt: row.TranscriptType}
-				txByKey[tkey] = t
-				txs = append(txs, t)
-			}
-			t.exons = append(t.exons, b)
-		case "exon":
+		hasTxName = hasTxName || row.TranscriptName != ""
+		hasTxType = hasTxType || row.TranscriptType != ""
+		tkey := gkey + "\t" + row.TranscriptID
+		t := txByKey[tkey]
+		if t == nil {
+			t = &gtfTx{gene: g, id: row.TranscriptID, name: row.TranscriptName, tt: row.TranscriptType}
+			txByKey[tkey] = t
+			txs = append(txs, t)
+			g.txs = append(g.txs, t)
+		}
+		t.exons = append(t.exons, b)
+		if level == "exon" {
 			ekey := gkey + "\t" + strconv.Itoa(b.start) + "\t" + strconv.Itoa(b.end)
 			e := exonByKey[ekey]
 			if e == nil {
@@ -287,8 +297,13 @@ func loadGtfFeatures(path string, tags []string, level string) ([]*countFeature,
 			// ngsutilsj lists a gene's transcripts from a HashMap.
 			fields := append(geneCols(g), strings.Join(javaHashOrder(g.txIDs), ","))
 			f := &countFeature{ref: g.ref, strand: g.strand, blocks: slices.Clone(g.exons),
-				fields: append(fields, loc(g.ref, g.start, g.end, g.strand)...)}
+				fields: append(fields, loc(g.ref, g.start, g.end, g.strand)...), reportIncompat: incompat}
 			f.finish()
+			if incompat {
+				for _, t := range g.txs {
+					f.txs = append(f.txs, newTxModel(t.exons, nil))
+				}
+			}
 			feats = append(feats, f)
 		}
 	case "transcript":
@@ -301,8 +316,9 @@ func loadGtfFeatures(path string, tags []string, level string) ([]*countFeature,
 		}
 		header = append(append(header, geneHeader...), locHeader...)
 		for _, t := range txs {
-			f := &countFeature{ref: t.gene.ref, strand: t.gene.strand, blocks: t.exons}
+			f := &countFeature{ref: t.gene.ref, strand: t.gene.strand, blocks: t.exons, byCompat: true}
 			f.finish()
+			f.txs = []*txModel{newTxModel(f.blocks, f)}
 			fields := []string{t.id}
 			if hasTxName {
 				fields = append(fields, t.name)
@@ -326,4 +342,13 @@ func loadGtfFeatures(path string, tags []string, level string) ([]*countFeature,
 		return nil, nil, fmt.Errorf("--level must be gene, transcript or exon, not %q", level)
 	}
 	return feats, header, nil
+}
+
+// newTxModel builds a transcript's structure from its exons (sorted and
+// merged, so two exons that abut are one: a zero-length intron cannot be
+// skipped).
+func newTxModel(exons []countBlock, owner *countFeature) *txModel {
+	f := &countFeature{blocks: slices.Clone(exons)}
+	f.finish()
+	return &txModel{exons: f.blocks, feat: owner}
 }

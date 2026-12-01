@@ -101,10 +101,13 @@ func TestSamCountGeneLevel(t *testing.T) {
 func TestSamCountTranscriptAndExonLevels(t *testing.T) {
 	sam, gtfPath := writeCountFiles(t, countSAM)
 	got, _ := runSamCountCmd(t, "--gtf", gtfPath, "--level", "transcript", sam)
-	want := "transcript_id\tgene_id\tgene_name\tgene_type\tchrom\tstart\tend\tstrand\tread_count\n" +
-		"T1\tG1\tOne\tprotein_coding\tchr1\t100\t400\t+\t5\n" +
-		"T2\tG1\tOne\tprotein_coding\tchr1\t100\t600\t+\t5\n" +
-		"T3\tG2\tTwo\tlncRNA\tchr1\t700\t800\t-\t2\n"
+	// Transcripts count by compatibility: edge starts before the exon and
+	// fits neither; p1 (its read 2 is in T1's second exon) and splB fit T1
+	// alone, splA T2 alone, u1 both.
+	want := "transcript_id\tgene_id\tgene_name\tgene_type\tchrom\tstart\tend\tstrand\tread_count\tunique_count\n" +
+		"T1\tG1\tOne\tprotein_coding\tchr1\t100\t400\t+\t3\t2\n" +
+		"T2\tG1\tOne\tprotein_coding\tchr1\t100\t600\t+\t2\t1\n" +
+		"T3\tG2\tTwo\tlncRNA\tchr1\t700\t800\t-\t2\t2\n"
 	if got != want {
 		t.Errorf("transcript level: got\n%s\nwant\n%s", got, want)
 	}
@@ -277,5 +280,85 @@ func TestSamCountWarnsAboutMissingContigs(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Q1\tOne\tprotein_coding\tT1,T2\tchrQ\t100\t600\t+\t0\n") {
 		t.Errorf("chrQ's genes are not written as zero:\n%s", out.String())
+	}
+}
+
+// A gene with a spliced isoform, S: [100,200) [300,400), and one retaining
+// its intron, R: [100,400).
+const irGTF = "chr1\tt\texon\t101\t200\t.\t+\t.\tgene_id \"G\"; transcript_id \"S\";\n" +
+	"chr1\tt\texon\t301\t400\t.\t+\t.\tgene_id \"G\"; transcript_id \"S\";\n" +
+	"chr1\tt\texon\t101\t400\t.\t+\t.\tgene_id \"G\"; transcript_id \"R\";\n"
+
+// The reads (0-based spans):
+//
+//	a      [150,190)                 in the shared exon: S and R
+//	b      [190,210)                 runs into the intron: R only
+//	c      [190,200) N [300,310)     S's splice: S only
+//	d      [250,270)                 wholly intronic: R only
+//	e      [180,200) N [350,360)     a junction S does not have: neither
+//	f      [150,170) + [250,270)     read 2 intronic: the pair fits R only
+//	g      [150,170) + [320,340)     both mates fit both: S and R
+const irSAM = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n" +
+	"a\t0\tchr1\t151\t60\t40M\t*\t0\t0\t*\t*\n" +
+	"f\t99\tchr1\t151\t60\t20M\t=\t251\t120\t*\t*\n" +
+	"g\t99\tchr1\t151\t60\t20M\t=\t321\t190\t*\t*\n" +
+	"e\t0\tchr1\t181\t60\t20M150N10M\t*\t0\t0\t*\t*\n" +
+	"b\t0\tchr1\t191\t60\t20M\t*\t0\t0\t*\t*\n" +
+	"c\t0\tchr1\t191\t60\t10M100N10M\t*\t0\t0\t*\t*\n" +
+	"d\t0\tchr1\t251\t60\t20M\t*\t0\t0\t*\t*\n" +
+	"f\t147\tchr1\t251\t60\t20M\t=\t151\t-120\t*\t*\n" +
+	"g\t147\tchr1\t321\t60\t20M\t=\t151\t-190\t*\t*\n"
+
+func writeIR(t *testing.T, gtfText string) (samPath, gtfPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	samPath, gtfPath = filepath.Join(dir, "ir.sam"), filepath.Join(dir, "ir.gtf")
+	if err := os.WriteFile(samPath, []byte(irSAM), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gtfPath, []byte(gtfText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return samPath, gtfPath
+}
+
+func TestSamCountIntronRetention(t *testing.T) {
+	samPath, gtfPath := writeIR(t, irGTF)
+	got, _ := runSamCountCmd(t, "--gtf", gtfPath, "--level", "transcript", samPath)
+	want := "transcript_id\tgene_id\tgene_name\tchrom\tstart\tend\tstrand\tread_count\tunique_count\n" +
+		"S\tG\t\tchr1\t100\t400\t+\t3\t1\n" + // a c g; c alone
+		"R\tG\t\tchr1\t100\t400\t+\t5\t3\n" // a b d f g; b d f alone
+	if got != want {
+		t.Errorf("transcripts: got\n%s\nwant\n%s", got, want)
+	}
+
+	// The gene touches all seven; only e fits neither isoform.
+	got, _ = runSamCountCmd(t, "--gtf", gtfPath, "--incompatible", samPath)
+	if !strings.Contains(got, "\t+\t7\t1\n") || !strings.Contains(got, "\tread_count\tincompatible_count\n") {
+		t.Errorf("gene, retained isoform annotated:\n%s", got)
+	}
+
+	// Without the retained isoform in the annotation, its evidence is
+	// incompatible with the gene: b runs into the intron, f's read 2 lies in
+	// it, and e's junction is wrong. d, wholly intronic, touches no exon.
+	spliced := strings.SplitAfterN(irGTF, "\n", 3)
+	samPath, gtfPath = writeIR(t, spliced[0]+spliced[1])
+	got, _ = runSamCountCmd(t, "--gtf", gtfPath, "--incompatible", samPath)
+	if !strings.Contains(got, "\t+\t6\t3\n") {
+		t.Errorf("gene, spliced isoform only:\n%s", got)
+	}
+}
+
+func TestSamCountIncompatibleNeedsGeneLevel(t *testing.T) {
+	samPath, gtfPath := writeIR(t, irGTF)
+	for _, args := range [][]string{
+		{"--gtf", gtfPath, "--level", "transcript", "--incompatible", samPath},
+		{"--bed", gtfPath, "--incompatible", samPath},
+	} {
+		root, _ := cmdtest.NewRoot(InitCmd, append([]string{"sam-count"}, args...)...)
+		root.SetErr(io.Discard)
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--incompatible") {
+			t.Errorf("%v: err = %v", args, err)
+		}
 	}
 }

@@ -36,6 +36,7 @@ type samCountOpts struct {
 	tags         tagFilterFlags
 
 	fpkm, tpm       bool
+	incompatible    bool
 	lenient, silent bool
 }
 
@@ -56,6 +57,17 @@ transcripts; a transcript's are its own exons; an exon and a BED region are
 one interval each. Two mates that both hit a feature count once, so the
 counts are fragments. A fragment hitting two overlapping features counts for
 both (see --contained to tighten what counts).
+
+Transcripts are counted more strictly: a fragment counts toward a transcript
+only if it is compatible with it -- every read of the fragment lies wholly
+in the transcript's exons, and every splice (N) in it is exactly one of the
+transcript's introns. A read running into an intron counts for a transcript
+that retains that intron and not for the spliced one; an unannotated or
+shifted junction, or a skipped exon, counts for neither. Pairs are judged
+whole, once both mates are seen. A fragment compatible with several
+transcripts counts for each; unique_count is those compatible with this
+transcript alone. With --level gene, --incompatible adds the fragments that
+touch a gene's exons but fit none of its transcripts.
 
 With --library-fr or --library-rf, only fragments on the feature's strand
 count; FR is read 1 on the transcript's strand, RF is read 1 opposite it
@@ -106,6 +118,7 @@ func init() {
 	f.StringVar(&o.cramRef, "cram-ref", "", "Reference FASTA for CRAM files (path, http(s):// URL, or s3://)")
 	o.tags.register(samCountCmd)
 
+	f.BoolVar(&o.incompatible, "incompatible", false, "With --level gene, add an incompatible_count column: fragments counted for the gene that fit none of its transcripts (intronic, retained introns, unannotated junctions)")
 	f.BoolVar(&o.fpkm, "fpkm", false, "Add length and fpkm columns (fragments per kilobase per million passing fragments)")
 	f.BoolVar(&o.tpm, "tpm", false, "Add length and tpm columns (transcripts per million, over the features counted)")
 	f.BoolVar(&o.lenient, "lenient", false, "Accepted for ngsutilsj compatibility (no effect)")
@@ -122,6 +135,9 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	}
 	if o.bed != "" && cmd.Flags().Changed("level") {
 		return fmt.Errorf("--level applies to --gtf, not --bed")
+	}
+	if o.incompatible && (o.gtf == "" || o.level != "gene") {
+		return fmt.Errorf("--incompatible applies to --gtf --level gene")
 	}
 	if o.output != "" && o.output != "-" {
 		if err := locator.CheckLocalOutput("--output", o.output); err != nil {
@@ -166,7 +182,7 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	if o.bed != "" {
 		feats, header, err = loadBedFeatures(o.bed, o.bedExtend)
 	} else {
-		feats, header, err = loadGtfFeatures(o.gtf, o.gtfTags, o.level)
+		feats, header, err = loadGtfFeatures(o.gtf, o.gtfTags, o.level, o.incompatible)
 	}
 	if err != nil {
 		return err
@@ -229,11 +245,18 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 		out = fh
 	}
 	w := bufio.NewWriter(out)
+	byTx := o.gtf != "" && o.level == "transcript"
 	fmt.Fprintln(w, "## program: "+buildinfo.String())
 	fmt.Fprintln(w, "## cmd: "+buildinfo.CommandLine())
 	fmt.Fprintln(w, "## input: "+bamPath)
 	fmt.Fprintln(w, "## library-orientation: "+strings.ToUpper(orient))
 	fmt.Fprintln(w, "## counts: number of fragments")
+	if byTx {
+		fmt.Fprintln(w, "## counts: fragments compatible with the transcript (all of each read in its exons, every splice one of its introns); unique_count: compatible with no other transcript")
+	}
+	if o.incompatible {
+		fmt.Fprintln(w, "## counts: incompatible_count: fragments counted for the gene that fit none of its transcripts")
+	}
 	if o.startOnly {
 		fmt.Fprintln(w, "## counts: starting positions only")
 	}
@@ -254,6 +277,12 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	}
 
 	cols := append(slices.Clone(header), "read_count")
+	if byTx {
+		cols = append(cols, "unique_count")
+	}
+	if o.incompatible {
+		cols = append(cols, "incompatible_count")
+	}
 	if o.fpkm || o.tpm {
 		cols = append(cols, "length")
 	}
@@ -274,6 +303,12 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	}
 	for _, f := range feats {
 		row := append(slices.Clone(f.fields), fmt.Sprint(f.count))
+		if byTx {
+			row = append(row, fmt.Sprint(f.unique))
+		}
+		if o.incompatible {
+			row = append(row, fmt.Sprint(f.incompatible))
+		}
 		if o.fpkm || o.tpm {
 			row = append(row, fmt.Sprint(f.length))
 		}
