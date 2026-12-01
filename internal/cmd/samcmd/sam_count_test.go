@@ -5,9 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/compgenlab/cghts/htsio"
 	"github.com/compgenlab/cgkit/internal/cmdtest"
 )
 
@@ -359,6 +361,141 @@ func TestSamCountIncompatibleNeedsGeneLevel(t *testing.T) {
 		root.SetErr(io.Discard)
 		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--incompatible") {
 			t.Errorf("%v: err = %v", args, err)
+		}
+	}
+}
+
+// wideFixture writes countSAM twice -- once as sample A (SM:A, chr1), once
+// with the reads after p1 dropped and the contig spelled "1", with no @RG --
+// plus the GTF.
+func wideFixture(t *testing.T) (a, b, gtfPath string) {
+	t.Helper()
+	a, gtfPath = writeCountFiles(t, strings.Replace(countSAM, "@SQ\tSN:chr1\tLN:1000\n", "@SQ\tSN:chr1\tLN:1000\n@RG\tID:x\tSM:A\n", 1))
+	var kept []string
+	for _, line := range strings.SplitAfter(countSAM, "\n") {
+		if strings.HasPrefix(line, "splA") || strings.HasPrefix(line, "r8") {
+			continue
+		}
+		kept = append(kept, strings.ReplaceAll(line, "chr1", "1"))
+	}
+	b = filepath.Join(t.TempDir(), "second.sam")
+	if err := os.WriteFile(b, []byte(strings.Join(kept, "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return a, b, gtfPath
+}
+
+func TestSamCountWide(t *testing.T) {
+	a, b, gtfPath := wideFixture(t)
+	got, comments := runSamCountCmd(t, "--gtf", gtfPath, a, b)
+	// Sample B drops splA (G1) and r8 (G2). Its name is its file name, since
+	// it has no @RG, without its extension.
+	want := "gene_id\tgene_name\tgene_type\ttranscript_ids\tchrom\tstart\tend\tstrand\tlength\tA\tsecond\n" +
+		"G1\tOne\tprotein_coding\tT1,T2\tchr1\t100\t600\t+\t300\t5\t4\n" +
+		"G2\tTwo\tlncRNA\tT3\tchr1\t700\t800\t-\t100\t2\t1\n"
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	for _, line := range []string{"## value: read_count\n", "## sample: A\tinput=" + a + "\ttotal-fragments=8\n",
+		"## sample: second\tinput=" + b + "\ttotal-fragments=6\n"} {
+		if !strings.Contains(comments, line) {
+			t.Errorf("header lacks %q:\n%s", line, comments)
+		}
+	}
+	if strings.Contains(comments, "## input:") {
+		t.Errorf("a wide table names its inputs per sample, not as ## input:\n%s", comments)
+	}
+
+	got, _ = runSamCountCmd(t, "--gtf", gtfPath, "--names", "x,y", a, b)
+	if !strings.Contains(got, "\tlength\tx\ty\n") {
+		t.Errorf("--names x,y:\n%s", got)
+	}
+}
+
+// Each sample's column is that file counted alone: same counts, and the same
+// FPKM and TPM, which are per-sample (its own total, its own rates).
+func TestSamCountWideColumnsMatchSingleRuns(t *testing.T) {
+	a, b, gtfPath := wideFixture(t)
+	single := func(path, level, col string) []string {
+		got, _ := runSamCountCmd(t, "--gtf", gtfPath, "--level", level, "--fpkm", "--tpm", path)
+		rows := strings.Split(strings.TrimSpace(got), "\n")
+		idx := slices.Index(strings.Split(rows[0], "\t"), col)
+		var out []string
+		for _, r := range rows[1:] {
+			out = append(out, strings.Split(r, "\t")[idx])
+		}
+		return out
+	}
+	for _, tc := range []struct{ level, value string }{
+		{"gene", "read_count"}, {"gene", "fpkm"}, {"gene", "tpm"},
+		{"transcript", "read_count"}, {"transcript", "unique_count"}, {"transcript", "tpm"},
+		{"exon", "fpkm"},
+	} {
+		got, _ := runSamCountCmd(t, "--gtf", gtfPath, "--level", tc.level, "--value", tc.value, a, b)
+		rows := strings.Split(strings.TrimSpace(got), "\n")
+		for s, path := range []string{a, b} {
+			want := single(path, tc.level, tc.value)
+			for i, r := range rows[1:] {
+				f := strings.Split(r, "\t")
+				if cell := f[len(f)-2+s]; cell != want[i] {
+					t.Errorf("%s %s sample %d row %d: wide %s, alone %s", tc.level, tc.value, s, i, cell, want[i])
+				}
+			}
+		}
+	}
+}
+
+// --value on one file asks for the wide layout too: one sample column.
+func TestSamCountValueWithOneInput(t *testing.T) {
+	a, _, gtfPath := wideFixture(t)
+	got, _ := runSamCountCmd(t, "--gtf", gtfPath, "--value", "incompatible_count", a)
+	if !strings.HasPrefix(got, "gene_id\tgene_name\tgene_type\ttranscript_ids\tchrom\tstart\tend\tstrand\tlength\tA\n") {
+		t.Errorf("got\n%s", got)
+	}
+}
+
+func TestSamCountWideRefusals(t *testing.T) {
+	a, b, gtfPath := wideFixture(t)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--gtf", gtfPath, a, a}, "--names"},                       // same SM twice
+		{[]string{"--gtf", gtfPath, "--names", "x", a, b}, "1 names for 2"}, // too few names
+		{[]string{"--gtf", gtfPath, "--fpkm", a, b}, "--value fpkm"},
+		{[]string{"--gtf", gtfPath, "--value", "unique_count", a, b}, "--level transcript"},
+		{[]string{"--gtf", gtfPath, "--value", "counts", a, b}, "--value must be"},
+		{[]string{"--gtf", gtfPath, a, filepath.Join(t.TempDir(), "absent.bam")}, "absent.bam"},
+	} {
+		root, out := cmdtest.NewRoot(InitCmd, append([]string{"sam-count"}, tc.args...)...)
+		root.SetErr(io.Discard)
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: err = %v, want one mentioning %q", tc.args, err, tc.want)
+		}
+		// Refused before anything is counted or written (cobra's usage text
+		// aside).
+		if strings.Contains(out.String(), "gene_id\t") {
+			t.Errorf("%v: wrote output before refusing:\n%s", tc.args, out.String())
+		}
+	}
+}
+
+func TestSamCountSampleName(t *testing.T) {
+	hdr := func(lines ...string) *htsio.SamHeader { return &htsio.SamHeader{Lines: lines} }
+	for _, tc := range []struct {
+		h    *htsio.SamHeader
+		path string
+		want string
+	}{
+		{hdr("@RG\tID:1\tSM:NA12878", "@RG\tID:2\tSM:NA12878"), "x/run1.bam", "NA12878"}, // lanes of one sample
+		{hdr("@RG\tID:1\tSM:A", "@RG\tID:2\tSM:B"), "dir/merged.bam", "merged"},          // SMs disagree
+		{hdr("@HD\tVN:1.6"), "/data/s7.cram", "s7"},
+		{hdr(), "s8.sam.gz", "s8"},
+		{hdr(), "s9", "s9"},
+	} {
+		if got := sampleName(tc.h, tc.path); got != tc.want {
+			t.Errorf("sampleName(%v, %s) = %q, want %q", tc.h.Lines, tc.path, got, tc.want)
 		}
 	}
 }

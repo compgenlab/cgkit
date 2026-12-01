@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/compgenlab/cghts/htsio"
@@ -37,13 +38,15 @@ type samCountOpts struct {
 
 	fpkm, tpm       bool
 	incompatible    bool
+	value           string
+	names           []string
 	lenient, silent bool
 }
 
 var samCount samCountOpts
 
 var samCountCmd = &cobra.Command{
-	Use:     "sam-count [flags] <in.bam> (--bed regions.bed | --gtf genes.gtf)",
+	Use:     "sam-count [flags] <in.bam>... (--bed regions.bed | --gtf genes.gtf)",
 	Short:   "Count fragments per BED region, or per gene, transcript or exon of a GTF",
 	GroupID: "samcmd",
 	Long: `Count the fragments (read pairs, or unpaired reads) that align to each region
@@ -84,13 +87,22 @@ divides by the total fragments with a passing alignment anywhere in the file
 counted. TPM is relative to the features counted: count/length, scaled so the
 column sums to one million. Neither uses an effective length.
 
+Several alignment files make one wide table, ready for edgeR or DESeq2: the
+feature's columns and its length, then one column per sample holding one
+value -- read_count unless --value names another (unique_count,
+incompatible_count, fpkm or tpm). Each file is its own pass; the annotation
+is read once. A sample is named by its @RG SM when the file has exactly one,
+else by its file name; --names gives them outright. Give DE tools the raw
+read_count, never fpkm or tpm. One file keeps the single-sample layout above
+unless --value is given.
+
 Differences from ngsutilsj bam-count: features on contigs absent from the
 alignment file are written with zero counts rather than dropped; a read
 touching only the first base of an exon counts (ngsutilsj misses it by one);
 and --bins and --tabix are not implemented.`,
-	Args: cobra.ExactArgs(1),
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runSamCount(cmd, args[0], &samCount)
+		return runSamCount(cmd, args, &samCount)
 	},
 }
 
@@ -121,6 +133,8 @@ func init() {
 	f.BoolVar(&o.incompatible, "incompatible", false, "With --level gene, add an incompatible_count column: fragments counted for the gene that fit none of its transcripts (intronic, retained introns, unannotated junctions)")
 	f.BoolVar(&o.fpkm, "fpkm", false, "Add length and fpkm columns (fragments per kilobase per million passing fragments)")
 	f.BoolVar(&o.tpm, "tpm", false, "Add length and tpm columns (transcripts per million, over the features counted)")
+	f.StringVar(&o.value, "value", "", "Wide table: the value in each sample's column -- read_count (the default with several inputs), unique_count, incompatible_count, fpkm or tpm")
+	f.StringSliceVar(&o.names, "names", nil, "Sample names for the inputs, in order (comma-separated; default: each file's @RG SM, else its file name)")
 	f.BoolVar(&o.lenient, "lenient", false, "Accepted for ngsutilsj compatibility (no effect)")
 	f.BoolVar(&o.silent, "silent", false, "Accepted for ngsutilsj compatibility (no effect)")
 
@@ -129,15 +143,85 @@ func init() {
 	samCountCmd.MarkFlagsMutuallyExclusive("library-fr", "library-rf", "library-unstranded")
 }
 
-func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
+// countSample is one alignment file's results, by feature index.
+type countSample struct {
+	name, path         string
+	total              int64
+	count, unique, inc []int64
+	missing            []string // annotation contigs this file lacks
+}
+
+// sampleName is a file's SM when its @RG lines agree on exactly one, else the
+// file name without its directory and alignment extension.
+func sampleName(h *htsio.SamHeader, path string) string {
+	sms := map[string]bool{}
+	for _, line := range h.Lines {
+		if !strings.HasPrefix(line, "@RG") {
+			continue
+		}
+		for _, f := range strings.Split(line, "\t") {
+			if v, ok := strings.CutPrefix(f, "SM:"); ok && v != "" {
+				sms[v] = true
+			}
+		}
+	}
+	if len(sms) == 1 {
+		for sm := range sms {
+			return sm
+		}
+	}
+	base := path
+	if i := strings.LastIndexAny(base, "/\\"); i >= 0 {
+		base = base[i+1:]
+	}
+	for _, ext := range []string{".gz", ".bam", ".cram", ".sam"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+	return base
+}
+
+// checkCountHeader refuses a file whose header says it is not
+// coordinate-sorted, before any counting.
+func checkCountHeader(h *htsio.SamHeader, path string) error {
+	for _, line := range h.Lines {
+		if strings.HasPrefix(line, "@HD") && (strings.Contains(line, "\tSO:queryname") || strings.Contains(line, "\tSO:unsorted")) {
+			return fmt.Errorf("%s is not coordinate-sorted (%s); sort it with samtools sort", path, line)
+		}
+	}
+	return nil
+}
+
+func runSamCount(cmd *cobra.Command, paths []string, o *samCountOpts) error {
 	if o.bedExtend < 0 {
 		return fmt.Errorf("--bed-extend must be >= 0")
 	}
 	if o.bed != "" && cmd.Flags().Changed("level") {
 		return fmt.Errorf("--level applies to --gtf, not --bed")
 	}
+	wide := len(paths) > 1 || o.value != ""
+	value := o.value
+	if value == "" {
+		value = "read_count"
+	}
+	switch value {
+	case "read_count", "fpkm", "tpm":
+	case "unique_count":
+		if o.gtf == "" || o.level != "transcript" {
+			return fmt.Errorf("--value unique_count applies to --gtf --level transcript")
+		}
+	case "incompatible_count":
+		o.incompatible = true
+	default:
+		return fmt.Errorf("--value must be read_count, unique_count, incompatible_count, fpkm or tpm, not %q", o.value)
+	}
 	if o.incompatible && (o.gtf == "" || o.level != "gene") {
 		return fmt.Errorf("--incompatible applies to --gtf --level gene")
+	}
+	if wide && (o.fpkm || o.tpm) {
+		return fmt.Errorf("with several inputs each sample has one column: use --value fpkm or --value tpm instead of --fpkm/--tpm")
+	}
+	if len(o.names) > 0 && len(o.names) != len(paths) {
+		return fmt.Errorf("--names gives %d names for %d inputs", len(o.names), len(paths))
 	}
 	if o.output != "" && o.output != "-" {
 		if err := locator.CheckLocalOutput("--output", o.output); err != nil {
@@ -176,6 +260,38 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	for _, tf := range tagFilters {
 		filt.AddTagFilter(tf)
 	}
+	readerOpts := htsio.NewSamReaderOpts()
+	if o.cramRef != "" {
+		readerOpts.RefPath(o.cramRef)
+	}
+
+	// Every input's header first: a missing file, an unsorted one or a clash
+	// of names should not wait for the samples before it to be counted.
+	samples := make([]*countSample, len(paths))
+	seen := map[string]string{}
+	for i, path := range paths {
+		reader, err := htsio.OpenSamReader(cmd.Context(), path, readerOpts)
+		if err != nil {
+			return fmt.Errorf("opening %s: %w", path, err)
+		}
+		h, err := reader.Header()
+		reader.Close()
+		if err != nil {
+			return fmt.Errorf("reading header of %s: %w", path, err)
+		}
+		if err := checkCountHeader(h, path); err != nil {
+			return err
+		}
+		name := sampleName(h, path)
+		if len(o.names) > 0 {
+			name = o.names[i]
+		}
+		if prev, ok := seen[name]; ok {
+			return fmt.Errorf("%s and %s are both sample %q; name them with --names", prev, path, name)
+		}
+		seen[name] = path
+		samples[i] = &countSample{name: name, path: path}
+	}
 
 	var feats []*countFeature
 	var header []string
@@ -188,51 +304,10 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 		return err
 	}
 
-	readerOpts := htsio.NewSamReaderOpts()
-	if o.cramRef != "" {
-		readerOpts.RefPath(o.cramRef)
-	}
-	reader, err := htsio.OpenSamReader(cmd.Context(), bamPath, readerOpts)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", bamPath, err)
-	}
-	defer reader.Close()
-	samHeader, err := reader.Header()
-	if err != nil {
-		return fmt.Errorf("reading header of %s: %w", bamPath, err)
-	}
-	for _, line := range samHeader.Lines {
-		if strings.HasPrefix(line, "@HD") && (strings.Contains(line, "\tSO:queryname") || strings.Contains(line, "\tSO:unsorted")) {
-			return fmt.Errorf("%s is not coordinate-sorted (%s); sort it with samtools sort", bamPath, line)
+	for _, smp := range samples {
+		if err := countOneSample(cmd, smp, feats, readerOpts, filt, orient, o); err != nil {
+			return err
 		}
-	}
-	refOrder := map[string]int{}
-	var bamRefs []string
-	for i, r := range samHeader.References() {
-		refOrder[r.Name] = i
-		bamRefs = append(bamRefs, r.Name)
-	}
-
-	// Features by the contig name the alignment file uses (chr1 / 1 / NC_...).
-	contigs := vcf.NewContigConverter(bamRefs)
-	byRef := map[string][]*countFeature{}
-	missing := map[string]bool{}
-	for _, f := range feats {
-		name, ok := contigs.Resolve(f.ref)
-		if !ok {
-			missing[f.ref] = true
-			continue
-		}
-		byRef[name] = append(byRef[name], f)
-	}
-	for _, fs := range byRef {
-		slices.SortStableFunc(fs, func(a, b *countFeature) int { return a.start - b.start })
-	}
-
-	eng := &countEngine{orient: orient, unique: o.unique, contained: o.contained, startOnly: o.startOnly,
-		pass: filt.PassesFilters, byRef: byRef}
-	if err := eng.run(reader.Records(), refOrder); err != nil {
-		return fmt.Errorf("%s: %w", bamPath, err)
 	}
 
 	out := cmd.OutOrStdout()
@@ -248,7 +323,9 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 	byTx := o.gtf != "" && o.level == "transcript"
 	fmt.Fprintln(w, "## program: "+buildinfo.String())
 	fmt.Fprintln(w, "## cmd: "+buildinfo.CommandLine())
-	fmt.Fprintln(w, "## input: "+bamPath)
+	if !wide {
+		fmt.Fprintln(w, "## input: "+samples[0].path)
+	}
 	fmt.Fprintln(w, "## library-orientation: "+strings.ToUpper(orient))
 	fmt.Fprintln(w, "## counts: number of fragments")
 	if byTx {
@@ -272,73 +349,178 @@ func runSamCount(cmd *cobra.Command, bamPath string, o *samCountOpts) error {
 		fmt.Fprintln(w, "## source: gtf "+o.gtf)
 		fmt.Fprintln(w, "## level: "+o.level)
 	}
-	if o.fpkm || o.tpm {
-		fmt.Fprintf(w, "## total-fragments: %d\n", eng.total)
-	}
-
-	cols := append(slices.Clone(header), "read_count")
-	if byTx {
-		cols = append(cols, "unique_count")
-	}
-	if o.incompatible {
-		cols = append(cols, "incompatible_count")
-	}
-	if o.fpkm || o.tpm {
-		cols = append(cols, "length")
-	}
-	if o.fpkm {
-		cols = append(cols, "fpkm")
-	}
-	if o.tpm {
-		cols = append(cols, "tpm")
-	}
-	fmt.Fprintln(w, strings.Join(cols, "\t"))
-
-	// TPM's denominator: the per-base rate summed over the features.
-	var rateSum float64
-	for _, f := range feats {
-		if f.length > 0 {
-			rateSum += float64(f.count) / float64(f.length)
+	if wide {
+		fmt.Fprintln(w, "## value: "+value)
+		for _, smp := range samples {
+			fmt.Fprintf(w, "## sample: %s\tinput=%s\ttotal-fragments=%d\n", smp.name, smp.path, smp.total)
 		}
+	} else if o.fpkm || o.tpm {
+		fmt.Fprintf(w, "## total-fragments: %d\n", samples[0].total)
 	}
-	for _, f := range feats {
-		row := append(slices.Clone(f.fields), fmt.Sprint(f.count))
+
+	if wide {
+		cols := append(slices.Clone(header), "length")
+		for _, smp := range samples {
+			cols = append(cols, smp.name)
+		}
+		fmt.Fprintln(w, strings.Join(cols, "\t"))
+		cells := make([][]string, len(samples))
+		for s, smp := range samples {
+			cells[s] = sampleColumn(smp, feats, value)
+		}
+		for i, f := range feats {
+			row := append(slices.Clone(f.fields), strconv.Itoa(f.length))
+			for s := range samples {
+				row = append(row, cells[s][i])
+			}
+			fmt.Fprintln(w, strings.Join(row, "\t"))
+		}
+	} else {
+		smp := samples[0]
+		cols := append(slices.Clone(header), "read_count")
 		if byTx {
-			row = append(row, fmt.Sprint(f.unique))
+			cols = append(cols, "unique_count")
 		}
 		if o.incompatible {
-			row = append(row, fmt.Sprint(f.incompatible))
+			cols = append(cols, "incompatible_count")
 		}
 		if o.fpkm || o.tpm {
-			row = append(row, fmt.Sprint(f.length))
+			cols = append(cols, "length")
 		}
 		if o.fpkm {
-			v := 0.0
-			if f.length > 0 && eng.total > 0 {
-				v = float64(f.count) * 1e9 / (float64(f.length) * float64(eng.total))
-			}
-			row = append(row, formatNorm(v))
+			cols = append(cols, "fpkm")
 		}
 		if o.tpm {
-			v := 0.0
-			if f.length > 0 && rateSum > 0 {
-				v = float64(f.count) / float64(f.length) / rateSum * 1e6
-			}
-			row = append(row, formatNorm(v))
+			cols = append(cols, "tpm")
 		}
-		fmt.Fprintln(w, strings.Join(row, "\t"))
+		fmt.Fprintln(w, strings.Join(cols, "\t"))
+		var fpkm, tpm []string
+		if o.fpkm {
+			fpkm = sampleColumn(smp, feats, "fpkm")
+		}
+		if o.tpm {
+			tpm = sampleColumn(smp, feats, "tpm")
+		}
+		for i, f := range feats {
+			row := append(slices.Clone(f.fields), strconv.FormatInt(smp.count[i], 10))
+			if byTx {
+				row = append(row, strconv.FormatInt(smp.unique[i], 10))
+			}
+			if o.incompatible {
+				row = append(row, strconv.FormatInt(smp.inc[i], 10))
+			}
+			if o.fpkm || o.tpm {
+				row = append(row, strconv.Itoa(f.length))
+			}
+			if o.fpkm {
+				row = append(row, fpkm[i])
+			}
+			if o.tpm {
+				row = append(row, tpm[i])
+			}
+			fmt.Fprintln(w, strings.Join(row, "\t"))
+		}
 	}
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if len(missing) > 0 {
-		names := make([]string, 0, len(missing))
-		for n := range missing {
-			names = append(names, n)
+	for _, smp := range samples {
+		if len(smp.missing) > 0 {
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: %d annotation contig(s) are not in %s; their features are counted as 0: %s\n",
+				len(smp.missing), smp.path, strings.Join(smp.missing, ", "))
 		}
-		slices.Sort(names)
-		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: %d annotation contig(s) are not in %s; their features are counted as 0: %s\n",
-			len(names), bamPath, strings.Join(names, ", "))
 	}
 	return nil
+}
+
+// countOneSample makes one pass over one alignment file, leaving its counts
+// in smp. Features are matched to the file's own contig names, which may be
+// spelled differently from one file to the next.
+func countOneSample(cmd *cobra.Command, smp *countSample, feats []*countFeature, readerOpts, filt *htsio.SamReaderOpts, orient string, o *samCountOpts) error {
+	reader, err := htsio.OpenSamReader(cmd.Context(), smp.path, readerOpts)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", smp.path, err)
+	}
+	defer reader.Close()
+	samHeader, err := reader.Header()
+	if err != nil {
+		return fmt.Errorf("reading header of %s: %w", smp.path, err)
+	}
+	refOrder := map[string]int{}
+	var bamRefs []string
+	for i, r := range samHeader.References() {
+		refOrder[r.Name] = i
+		bamRefs = append(bamRefs, r.Name)
+	}
+	contigs := vcf.NewContigConverter(bamRefs)
+	byRef := map[string][]*countFeature{}
+	missing := map[string]bool{}
+	for _, f := range feats {
+		f.count, f.unique, f.incompatible = 0, 0, 0
+		name, ok := contigs.Resolve(f.ref)
+		if !ok {
+			missing[f.ref] = true
+			continue
+		}
+		byRef[name] = append(byRef[name], f)
+	}
+	for _, fs := range byRef {
+		slices.SortStableFunc(fs, func(a, b *countFeature) int { return a.start - b.start })
+	}
+
+	eng := &countEngine{orient: orient, unique: o.unique, contained: o.contained, startOnly: o.startOnly,
+		pass: filt.PassesFilters, byRef: byRef}
+	if err := eng.run(reader.Records(), refOrder); err != nil {
+		return fmt.Errorf("%s: %w", smp.path, err)
+	}
+	smp.total = eng.total
+	smp.count = make([]int64, len(feats))
+	smp.unique = make([]int64, len(feats))
+	smp.inc = make([]int64, len(feats))
+	for i, f := range feats {
+		smp.count[i], smp.unique[i], smp.inc[i] = f.count, f.unique, f.incompatible
+	}
+	for n := range missing {
+		smp.missing = append(smp.missing, n)
+	}
+	slices.Sort(smp.missing)
+	return nil
+}
+
+// sampleColumn renders one value for every feature of one sample. FPKM
+// divides by the sample's passing fragments; TPM by its per-base rates summed
+// over the features.
+func sampleColumn(smp *countSample, feats []*countFeature, value string) []string {
+	out := make([]string, len(feats))
+	var rateSum float64
+	if value == "tpm" {
+		for i, f := range feats {
+			if f.length > 0 {
+				rateSum += float64(smp.count[i]) / float64(f.length)
+			}
+		}
+	}
+	for i, f := range feats {
+		switch value {
+		case "read_count":
+			out[i] = strconv.FormatInt(smp.count[i], 10)
+		case "unique_count":
+			out[i] = strconv.FormatInt(smp.unique[i], 10)
+		case "incompatible_count":
+			out[i] = strconv.FormatInt(smp.inc[i], 10)
+		case "fpkm":
+			v := 0.0
+			if f.length > 0 && smp.total > 0 {
+				v = float64(smp.count[i]) * 1e9 / (float64(f.length) * float64(smp.total))
+			}
+			out[i] = formatNorm(v)
+		case "tpm":
+			v := 0.0
+			if f.length > 0 && rateSum > 0 {
+				v = float64(smp.count[i]) / float64(f.length) / rateSum * 1e6
+			}
+			out[i] = formatNorm(v)
+		}
+	}
+	return out
 }
