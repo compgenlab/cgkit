@@ -4,18 +4,15 @@ import (
 	"fmt"
 	"strings"
 
-	"compress/gzip"
 	"github.com/compgenlab/cghts/htsio"
 	_ "github.com/compgenlab/cghts/htsio/bam"
 	_ "github.com/compgenlab/cghts/htsio/cram"
 	_ "github.com/compgenlab/cghts/htsio/sam"
-	"io"
-	"os"
 
-	"github.com/compgenlab/cghts/seqio"
 	"github.com/compgenlab/cghts/support/sequtils"
 	"github.com/compgenlab/cghts/support/stringutils"
-	"github.com/compgenlab/cgkit/internal/locator"
+	"github.com/compgenlab/cgkit/internal/extsort"
+	"github.com/compgenlab/cgkit/internal/fxout"
 	"github.com/spf13/cobra"
 )
 
@@ -75,11 +72,6 @@ output, stdout included.
 
   sam-tofastq in.bam --R1 reads_R1.fastq.gz --R2 reads_R2.fastq.gz
   sam-tofastq --interleaved in.bam | bwa mem -p ref.fa -`
-
-// sortMemHelp explains --sort-mem in reads. A buffered record costs about its
-// name, sequence, quality and comment plus 96 bytes (fragment.size); 768M is
-// samtools sort's default.
-const sortMemHelp = "768M holds about 1.8 million 150 bp reads or 40,000 10 kb reads (process peak is about 1.5-2x this)"
 
 // samToFastxOpts holds one command's flags; sam-tofasta and sam-tofastq each
 // have their own, since cobra binds a flag to a variable per command.
@@ -142,98 +134,8 @@ func (o *samToFastxOpts) checkModes(args []string) error {
 	return nil
 }
 
-// fxWriter writes fragments as FASTA or FASTQ. gz and file are set only
-// when --gz compresses an output whose name does not already ask for it;
-// seqio handles a ".gz" name itself.
-type fxWriter struct {
-	fa   *seqio.FastaWriter
-	fq   *seqio.FastqWriter
-	gz   *gzip.Writer
-	file *os.File
-}
-
-func (w *fxWriter) write(f *fragment) error {
-	if w.fq != nil {
-		if err := w.fq.WriteRecord(f.name, f.comment, f.seq, f.qual); err != nil {
-			return fmt.Errorf("write FASTQ: %w", err)
-		}
-		return nil
-	}
-	if err := w.fa.WriteRecord(f.name, f.comment, f.seq); err != nil {
-		return fmt.Errorf("write FASTA: %w", err)
-	}
-	return nil
-}
-
-// close flushes the output and writes any gzip trailer, so its error is the
-// one that says whether the file is whole. Safe to call more than once.
-func (w *fxWriter) close() error {
-	var err error
-	switch {
-	case w.fq != nil:
-		err = w.fq.Close()
-	case w.fa != nil:
-		err = w.fa.Close()
-	}
-	w.fq, w.fa = nil, nil
-	if w.gz != nil {
-		if cerr := w.gz.Close(); err == nil {
-			err = cerr
-		}
-		w.gz = nil
-	}
-	if w.file != nil {
-		if cerr := w.file.Close(); err == nil {
-			err = cerr
-		}
-		w.file = nil
-	}
-	return err
-}
-
-// openFx opens path for writing, or stdout for "" or "-". A name ending in
-// ".gz" is gzip-compressed; so is anything else when gz is set.
-func openFx(stdout io.Writer, what, path string, fastq, gz bool) (*fxWriter, error) {
-	toStdout := path == "" || path == "-"
-	if !toStdout {
-		if err := locator.CheckLocalOutput(what, path); err != nil {
-			return nil, err
-		}
-	}
-	if !toStdout && (!gz || strings.HasSuffix(path, ".gz")) {
-		if fastq {
-			w, err := seqio.OpenFastqWriter(path)
-			if err != nil {
-				return nil, fmt.Errorf("open %s: %w", what, err)
-			}
-			return &fxWriter{fq: w}, nil
-		}
-		w, err := seqio.OpenFastaWriter(path)
-		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", what, err)
-		}
-		return &fxWriter{fa: w}, nil
-	}
-
-	fw := &fxWriter{}
-	out := stdout
-	if !toStdout {
-		fh, err := os.Create(path)
-		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", what, err)
-		}
-		fw.file, out = fh, fh
-	}
-	if gz {
-		fw.gz = gzip.NewWriter(out)
-		out = fw.gz
-	}
-	if fastq {
-		fw.fq = seqio.NewFastqWriter(out)
-	} else {
-		fw.fa = seqio.NewFastaWriter(out)
-	}
-	return fw, nil
+func writeFrag(w *fxout.Writer, f *fragment) error {
+	return w.Write(f.name, f.comment, f.seq, f.qual)
 }
 
 // hasSequence reports whether a record carries the read's bases. Aligners
@@ -270,7 +172,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	if err := o.checkModes(args); err != nil {
 		return err
 	}
-	memLimit, err := parseByteSize(o.sortMem)
+	memLimit, err := extsort.ParseSize(o.sortMem)
 	if err != nil {
 		return fmt.Errorf("--sort-mem: %w", err)
 	}
@@ -295,9 +197,9 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 
 	// Every writer is closed exactly once, and the first close error is the
 	// one returned: a close is where a full disk shows up.
-	var writers []*fxWriter
-	open := func(what, path string) (*fxWriter, error) {
-		w, err := openFx(cmd.OutOrStdout(), what, path, fastq, o.gz)
+	var writers []*fxout.Writer
+	open := func(what, path string) (*fxout.Writer, error) {
+		w, err := fxout.Open(cmd.OutOrStdout(), what, path, fastq, o.gz)
 		if err == nil {
 			writers = append(writers, w)
 		}
@@ -306,7 +208,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	closeAll := func() error {
 		var first error
 		for _, w := range writers {
-			if err := w.close(); err != nil && first == nil {
+			if err := w.Close(); err != nil && first == nil {
 				first = err
 			}
 		}
@@ -337,7 +239,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 				noSeq++
 				continue
 			}
-			if err := w.write(toFragment(rec, tags)); err != nil {
+			if err := writeFrag(w, toFragment(rec, tags)); err != nil {
 				return err
 			}
 		}
@@ -367,7 +269,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		}
 	}
 
-	var r1w, r2w, singles, all *fxWriter
+	var r1w, r2w, singles, all *fxout.Writer
 	switch {
 	case o.interleaved:
 		if r1w, err = open("output", positional); err != nil {
@@ -400,7 +302,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	writeSingle := func(f *fragment) error {
 		single++
 		if singles != nil {
-			return singles.write(f)
+			return writeFrag(singles, f)
 		}
 		return nil
 	}
@@ -411,7 +313,7 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		if all != nil {
 			for _, f := range c.best {
 				if f != nil {
-					if err := all.write(f); err != nil {
+					if err := writeFrag(all, f); err != nil {
 						return err
 					}
 				}
@@ -436,12 +338,12 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 		}
 		pairs++
 		if r1w != nil {
-			if err := r1w.write(r1); err != nil {
+			if err := writeFrag(r1w, r1); err != nil {
 				return err
 			}
 		}
 		if r2w != nil {
-			return r2w.write(r2)
+			return writeFrag(r2w, r2)
 		}
 		return nil
 	})
@@ -519,7 +421,7 @@ func init() {
 		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
 		f.BoolVar(&o.gz, "gz", false, "Gzip-compress every output, stdout included (a name ending in .gz always is)")
 		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
-		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+sortMemHelp)
+		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+extsort.MemHelp)
 		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 		o.reader.register(c.cmd)
 	}
