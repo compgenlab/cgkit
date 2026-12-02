@@ -14,4 +14,5 @@ func InitCmd(rootCmd *cobra.Command) {
 	}
 	rootCmd.AddCommand(fastqGCCmd)
 	rootCmd.AddCommand(fastqTagCmd)
+	rootCmd.AddCommand(fastqSortCmd)
 }

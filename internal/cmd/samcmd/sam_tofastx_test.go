@@ -1,6 +1,7 @@
 package samcmd
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/compgenlab/cghts/support/extsort"
 	"github.com/compgenlab/cgkit/internal/cmdtest"
 )
 
@@ -173,7 +175,7 @@ func names(recs []string) []string {
 
 func TestSamToFastqPairs(t *testing.T) {
 	in := writeSAM(t, coordSAM)
-	defer func(n int) { mergeFanIn = n }(mergeFanIn)
+	defer func(n int) { extsort.FanIn = n }(extsort.FanIn)
 	for _, extra := range [][]string{
 		nil,
 		// One record per sort run, merged in one level and then in several:
@@ -181,9 +183,9 @@ func TestSamToFastqPairs(t *testing.T) {
 		{"--sort-mem", "1"},
 		{"--sort-mem", "1", "fanin2"},
 	} {
-		mergeFanIn = 64
+		extsort.FanIn = 64
 		if slices.Contains(extra, "fanin2") {
-			mergeFanIn = 2
+			extsort.FanIn = 2
 			extra = extra[:2]
 		}
 		dir, tmp := t.TempDir(), t.TempDir()
@@ -448,39 +450,24 @@ func TestSamToFastqGzipOutput(t *testing.T) {
 	}
 }
 
-// Sort runs are always gzip-compressed, and read back exactly, a long read's
-// line and a comment with tabs included.
-func TestSortRunsAreCompressed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "run.tsv.gz")
-	frags := []*fragment{
+// A fragment survives a sort run exactly: a long read's line, the flag bits,
+// and a comment with tabs in it.
+func TestFragmentCodecRoundTrip(t *testing.T) {
+	for _, want := range []*fragment{
 		{name: "a", mate: 1, arrival: 1, seq: strings.Repeat("ACGT", 50_000), qual: strings.Repeat("5", 200_000), comment: "RG:Z:x\tBC:Z:AC"},
-		{name: "a", mate: 2, secondary: true, clipped: true, arrival: 2, seq: "GG", qual: "II"},
-	}
-	if err := writeRun(path, slices.Values(frags)); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !isGzip(b) {
-		t.Fatal("sort run is not gzip-compressed")
-	}
-	if len(b) > 200_000 {
-		t.Errorf("sort run is %d bytes for 400 kb of repetitive text; not compressed", len(b))
-	}
-	m, err := openMerge([]string{path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.close()
-	for _, want := range frags {
-		got, err := m.next()
-		if err != nil || got == nil || *got != *want {
-			t.Fatalf("read back %+v, %v; want %+v", got, err, want)
+		{name: "a b", mate: 2, secondary: true, clipped: true, arrival: 1 << 40, seq: "GG", qual: "II"},
+		{name: "c", mate: 0, clipped: true, arrival: 3},
+	} {
+		var b bytes.Buffer
+		w := bufio.NewWriter(&b)
+		fragmentCodec.Encode(w, want)
+		w.Flush()
+		if strings.Contains(b.String(), "\n") {
+			t.Fatalf("%s: encoding holds a newline", want.name)
 		}
-	}
-	if got, _ := m.next(); got != nil {
-		t.Errorf("extra record %+v", got)
+		got, err := fragmentCodec.Decode(b.String())
+		if err != nil || *got != *want {
+			t.Errorf("round trip: got %+v, %v; want %+v", got, err, want)
+		}
 	}
 }
