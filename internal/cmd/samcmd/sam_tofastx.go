@@ -14,6 +14,7 @@ import (
 	"github.com/compgenlab/cghts/support/stringutils"
 	"github.com/compgenlab/cgkit/internal/fastxsort"
 	"github.com/compgenlab/cgkit/internal/fxout"
+	"github.com/compgenlab/cgkit/internal/locator"
 	"github.com/spf13/cobra"
 )
 
@@ -293,8 +294,11 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 			return err
 		}
 	}
+	// The singletons file is created only when there is a read to put in it,
+	// so a run where every read pairs leaves no empty file behind. Its path is
+	// still checked now, so a remote one is refused before the sort.
 	if o.singlesPath != "" {
-		if singles, err = open("--singletons", o.singlesPath); err != nil {
+		if err := locator.CheckLocalOutput("--singletons", o.singlesPath); err != nil {
 			return err
 		}
 	}
@@ -302,10 +306,15 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	var pairs, single, duplicates, fallbacks int
 	writeSingle := func(f *fragment) error {
 		single++
-		if singles != nil {
-			return writeFrag(singles, f)
+		if o.singlesPath == "" {
+			return nil
 		}
-		return nil
+		if singles == nil {
+			if singles, err = open("--singletons", o.singlesPath); err != nil {
+				return err
+			}
+		}
+		return writeFrag(singles, f)
 	}
 	err = g.groups(func(group []*fragment) error {
 		c := chooseRecords(group)
@@ -364,8 +373,11 @@ func runSamToFastx(cmd *cobra.Command, args []string, fastq bool, o *samToFastxO
 	if fallbacks > 0 {
 		report("%d read(s) had no whole primary record and were written from a secondary or hard-clipped one", fallbacks)
 	}
-	if o.paired() && single > 0 && singles == nil {
+	if o.paired() && single > 0 && o.singlesPath == "" {
 		report("%d read(s) without a mate were not written (--singletons FILE keeps them)", single)
+	}
+	if o.singlesPath != "" && single == 0 {
+		report("every read had its mate; %s was not written", o.singlesPath)
 	}
 	return nil
 }
@@ -421,7 +433,7 @@ func init() {
 		f.BoolVar(&o.interleaved, "interleaved", false, "Write each pair as R1 then R2 to the one output")
 		f.BoolVar(&o.dedup, "dedup", false, "Write each read once, from its best record, without pairing")
 		f.BoolVar(&o.gz, "gz", false, "Gzip-compress every output, stdout included (a name ending in .gz always is)")
-		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them)")
+		f.StringVar(&o.singlesPath, "singletons", "", "With pairing, write reads without a mate here (default: drop them); not created when every read has its mate")
 		f.StringVar(&o.sortMem, "sort-mem", "768M", "With pairing or --dedup, records held in memory per sort run before spilling to disk; "+fastxsort.SortMemHelp)
 		f.StringVar(&o.tmpDir, "tmpdir", "", "Directory for sort spill files (default: the system temp directory)")
 		o.reader.register(c.cmd)
