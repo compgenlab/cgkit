@@ -471,3 +471,32 @@ func TestFragmentCodecRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// When every read has its mate there is nothing for --singletons, and no file
+// is created for it -- an empty one would read as a sample with no orphans
+// rather than as nothing to write.
+func TestSamToFastqNoSingletonsNoFile(t *testing.T) {
+	const allPaired = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n" +
+		"a\t99\tchr1\t100\t60\t4M\t=\t200\t104\tACGT\tIIII\n" +
+		"b\t99\tchr1\t150\t60\t4M\t=\t250\t104\tCCCC\tIIII\n" +
+		"a\t147\tchr1\t200\t60\t4M\t=\t100\t-104\tAAAA\tIIII\n" +
+		"b\t147\tchr1\t250\t60\t4M\t=\t150\t-104\tGGGG\tIIII\n"
+	in := writeSAM(t, allPaired)
+	dir := t.TempDir()
+	r1, r2, se := filepath.Join(dir, "r1.fq"), filepath.Join(dir, "r2.fq"), filepath.Join(dir, "se.fq")
+	root, _ := cmdtest.NewRoot(InitCmd, "sam-tofastq", "--R1", r1, "--R2", r2, "--singletons", se, in)
+	var stderr bytes.Buffer
+	root.SetErr(&stderr)
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(fastqRecs(t, r1)); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("R1 = %v, want [a b]", got)
+	}
+	if _, err := os.Stat(se); !os.IsNotExist(err) {
+		t.Errorf("--singletons file exists with no singletons (stat err %v)", err)
+	}
+	if !strings.Contains(stderr.String(), "was not written") {
+		t.Errorf("stderr does not say the singletons file was not written: %q", stderr.String())
+	}
+}
