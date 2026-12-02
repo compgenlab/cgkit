@@ -3,6 +3,7 @@ package samcmd
 import (
 	"bufio"
 	"fmt"
+	"iter"
 	"os"
 	"strings"
 
@@ -185,6 +186,27 @@ func (f *samReaderFlags) buildReaderOpts() (*htsio.SamReaderOpts, error) {
 		opts.RefPath(f.cramRef)
 	}
 	return opts, nil
+}
+
+// records iterates the reader's records, restricted to --region/--ref when one
+// is given (which needs an index) and otherwise streaming the whole file.
+func (f *samReaderFlags) records(reader htsio.SamReader) (iter.Seq2[*htsio.SamRecord, error], error) {
+	regionStr := f.queryRegion()
+	if regionStr == "" {
+		return reader.Records(), nil
+	}
+	ref, start, end, err := htsio.ParseRegion(regionStr)
+	if err != nil {
+		return nil, err
+	}
+	if end < 0 {
+		end = 1<<30 - 1
+	}
+	recs, err := reader.Query(ref, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("query %q: %w", regionStr, err)
+	}
+	return recs, nil
 }
 
 // queryRegion returns the region string from --region or --ref flags.
