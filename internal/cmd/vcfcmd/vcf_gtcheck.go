@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -58,8 +59,10 @@ Sites are the VCF's biallelic SNVs with a cohort allele frequency between
 --min-af and --max-af, on autosomes unless --include-sex. A sample with no
 ALT call at a site is hom-ref there, as in any joint-called, array or imputed
 VCF. --exclude drops listed sites (one "chrom pos" per line, 1-based, '#'
-comments allowed), e.g. known RNA editing sites (REDIportal), which otherwise
-read as alt alleles at hom-ref sites.
+comments allowed, further columns ignored, gzip read), e.g. known RNA editing
+sites, which otherwise read as alt alleles at hom-ref sites. REDIportal's
+table can be given as downloaded: a first line with a non-numeric position is
+taken as a header.
 
 At each site the reads are classified: "both" alleles needs --min-allele-reads
 and --min-allele-frac for each; an allele below --min-allele-frac is error;
@@ -156,10 +159,47 @@ func isSexOrMito(chrom string) bool {
 }
 
 // gtCounts holds every library's counts, keyed through one shared site index
-// so a site seen by many libraries is stored once.
+// so a site seen by many libraries is stored once. chroms interns contig
+// names: a key's chrom would otherwise be a substring of its input line and
+// keep the whole line alive.
+//
+// Every library is held in memory at once (the VCF is read in one pass, and
+// each site needs all libraries), so the per-library table is a sorted slice
+// of 12-byte entries rather than a map: measured, a map[int32]Counts cost
+// ~90 bytes per (library, covered site), 9 GB for 100 RNA-seq libraries with
+// 1M covered sites each.
 type gtCounts struct {
-	sites map[gtSiteKey]int32
-	libs  []map[int32]gtcheck.Counts
+	sites  map[gtSiteKey]int32
+	chroms map[string]string
+	libs   []gtLibCounts
+}
+
+// gtLibSite is one library's reads at one site, by shared site index.
+type gtLibSite struct {
+	idx      int32
+	ref, alt uint32
+}
+
+// gtLibCounts is one library's sites, sorted by idx.
+type gtLibCounts []gtLibSite
+
+func (lc gtLibCounts) get(idx int32) (gtcheck.Counts, bool) {
+	i, ok := slices.BinarySearchFunc(lc, idx, func(e gtLibSite, t int32) int {
+		return int(e.idx) - int(t)
+	})
+	if !ok {
+		return gtcheck.Counts{}, false
+	}
+	return gtcheck.Counts{Ref: int(lc[i].ref), Alt: int(lc[i].alt)}, true
+}
+
+func (gc *gtCounts) intern(chrom string) string {
+	if c, ok := gc.chroms[chrom]; ok {
+		return c
+	}
+	c := strings.Clone(chrom)
+	gc.chroms[c] = c
+	return c
 }
 
 func runVcfGtCheck(cmd *cobra.Command, vcfPath string, countPaths []string, o *gtCheckOpts) error {
@@ -178,7 +218,7 @@ func runVcfGtCheck(cmd *cobra.Command, vcfPath string, countPaths []string, o *g
 		return err
 	}
 
-	gc := &gtCounts{sites: map[gtSiteKey]int32{}}
+	gc := &gtCounts{sites: map[gtSiteKey]int32{}, chroms: map[string]string{}}
 	libNames := make([]string, len(countPaths))
 	for i, p := range countPaths {
 		name, counts, err := readGtCounts(gc, p)
@@ -263,7 +303,7 @@ func runVcfGtCheck(cmd *cobra.Command, vcfPath string, countPaths []string, o *g
 		}
 		covered := false
 		for i, lib := range gc.libs {
-			counts[i], has[i] = lib[idx]
+			counts[i], has[i] = lib.get(idx)
 			covered = covered || has[i]
 		}
 		if !covered {
@@ -363,7 +403,7 @@ func parseDosage(gt string) gtcheck.Genotype {
 
 // readGtCounts reads one sam-vcfcount table into gc's shared site index and
 // returns the library's name and counts. Only SNV rows are kept.
-func readGtCounts(gc *gtCounts, path string) (string, map[int32]gtcheck.Counts, error) {
+func readGtCounts(gc *gtCounts, path string) (string, gtLibCounts, error) {
 	rc, err := openMaybeGzip(path)
 	if err != nil {
 		return "", nil, err
@@ -371,7 +411,7 @@ func readGtCounts(gc *gtCounts, path string) (string, map[int32]gtcheck.Counts, 
 	defer rc.Close()
 
 	name := libNameFromPath(path)
-	counts := map[int32]gtcheck.Counts{}
+	var counts gtLibCounts
 	var col map[string]int
 	need := []string{"chrom", "pos", "ref", "alt", "ref_count", "alt_count"}
 	sc := bufio.NewScanner(rc)
@@ -418,22 +458,32 @@ func readGtCounts(gc *gtCounts, path string) (string, map[int32]gtcheck.Counts, 
 		if err := errors.Join(err1, err2, err3); err != nil {
 			return "", nil, fmt.Errorf("%s:%d: %w", path, line, err)
 		}
-		key := gtSiteKey{chrom: canonChrom(get("chrom")), pos: pos, ref: upperBase(ref[0]), alt: upperBase(alt[0])}
+		if refN < 0 || altN < 0 || refN > math.MaxUint32 || altN > math.MaxUint32 {
+			return "", nil, fmt.Errorf("%s:%d: read counts %d,%d out of range", path, line, refN, altN)
+		}
+		key := gtSiteKey{chrom: gc.intern(canonChrom(get("chrom"))), pos: pos, ref: upperBase(ref[0]), alt: upperBase(alt[0])}
 		idx, ok := gc.sites[key]
 		if !ok {
 			idx = int32(len(gc.sites))
 			gc.sites[key] = idx
 		}
-		if _, dup := counts[idx]; dup {
-			return "", nil, fmt.Errorf("%s:%d: %s:%d %s>%s appears twice", path, line, get("chrom"), pos, ref, alt)
-		}
-		counts[idx] = gtcheck.Counts{Ref: refN, Alt: altN}
+		counts = append(counts, gtLibSite{idx: idx, ref: uint32(refN), alt: uint32(altN)})
 	}
 	if err := sc.Err(); err != nil {
 		return "", nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 	if col == nil {
 		return "", nil, fmt.Errorf("%s: no header line; is this sam-vcfcount output?", path)
+	}
+	slices.SortFunc(counts, func(a, b gtLibSite) int { return int(a.idx) - int(b.idx) })
+	for i := 1; i < len(counts); i++ {
+		if counts[i].idx == counts[i-1].idx {
+			for k, idx := range gc.sites {
+				if idx == counts[i].idx {
+					return "", nil, fmt.Errorf("%s: %s:%d %c>%c appears twice", path, k.chrom, k.pos, k.ref, k.alt)
+				}
+			}
+		}
 	}
 	return name, counts, nil
 }
@@ -471,14 +521,23 @@ func openMaybeGzip(path string) (io.ReadCloser, error) {
 }
 
 // readGtExclude reads "chrom pos" lines; the key's ref/alt are left zero so it
-// matches a position whatever the alleles.
+// matches a position whatever the alleles. Further columns are ignored, and a
+// first line whose position is not a number is a header (REDIportal's table
+// starts "Region Position Ref Ed ..."); a bad position anywhere else is an
+// error, so a malformed file is not silently half-read.
 func readGtExclude(path string) (map[gtSiteKey]bool, error) {
 	out := map[gtSiteKey]bool{}
 	if path == "" {
 		return out, nil
 	}
+	first := true
 	err := readGtColumns(path, 2, func(f []string, line int) error {
 		pos, err := strconv.Atoi(f[1])
+		if err != nil && first {
+			first = false
+			return nil
+		}
+		first = false
 		if err != nil {
 			return fmt.Errorf("%s:%d: position %q: %w", path, line, f[1], err)
 		}

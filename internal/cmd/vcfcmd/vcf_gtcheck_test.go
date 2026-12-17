@@ -229,12 +229,45 @@ func TestVcfGtCheckExcludeAndErrors(t *testing.T) {
 		t.Errorf("everything excluded: %v", r)
 	}
 
+	// REDIportal as downloaded: a header row and extra columns.
+	var redi strings.Builder
+	redi.WriteString("Region\tPosition\tRef\tEd\tStrand\tdb\n")
+	for s := range 100 {
+		fmt.Fprintf(&redi, "chr1\t%d\tA\tG\t+\tA\n", 1000+10*s)
+	}
+	rediPath := filepath.Join(dir, "redi.txt")
+	if err := os.WriteFile(rediPath, []byte(redi.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr = runVcf(t, append([]string{"vcf-gtcheck", "-o", out, "--exclude", rediPath, vcfPath}, counts...)...)
+	if !strings.Contains(stderr, "98 excluded") {
+		t.Errorf("REDIportal-style exclude summary: %q", stderr)
+	}
+	// Only the first line may be a header: a bad position later is an error.
+	badEx := filepath.Join(dir, "badex.txt")
+	_ = os.WriteFile(badEx, []byte("chr1\t1000\nchr1\tx\n"), 0o644)
+	if err := runVcfErr(t, append([]string{"vcf-gtcheck", "--exclude", badEx, vcfPath}, counts...)...); err == nil || !strings.Contains(err.Error(), "position") {
+		t.Errorf("want position error past the header, got %v", err)
+	}
+
 	if err := runVcfErr(t, append([]string{"vcf-gtcheck", "--names", "a,b", vcfPath}, counts...)...); err == nil {
 		t.Error("want error for --names count mismatch")
 	}
 	if err := runVcfErr(t, "vcf-gtcheck", "--mono-rate", "1", vcfPath, counts[0]); err == nil {
 		t.Error("want error for --mono-rate 1")
 	}
+	// A site listed twice in one library is refused, wherever the repeat is.
+	orig, err := os.ReadFile(counts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(orig), "\n"), "\n")
+	dup := filepath.Join(dir, "dup.txt")
+	_ = os.WriteFile(dup, []byte(string(orig)+lines[len(lines)/2]+"\n"), 0o644)
+	if err := runVcfErr(t, "vcf-gtcheck", vcfPath, dup); err == nil || !strings.Contains(err.Error(), "appears twice") {
+		t.Errorf("want duplicate-site error, got %v", err)
+	}
+
 	bad := filepath.Join(dir, "bad.txt")
 	_ = os.WriteFile(bad, []byte("a\tb\n1\t2\n"), 0o644)
 	if err := runVcfErr(t, "vcf-gtcheck", vcfPath, bad); err == nil || !strings.Contains(err.Error(), "sam-vcfcount") {
