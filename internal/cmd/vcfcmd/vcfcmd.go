@@ -22,6 +22,7 @@ func InitCmd(rootCmd *cobra.Command) {
 	rootCmd.AddCommand(vcfSampleExportCmd)
 	rootCmd.AddCommand(vcfToCountCmd)
 	rootCmd.AddCommand(vcfGtCountCmd)
+	rootCmd.AddCommand(vcfGtCheckCmd)
 	rootCmd.AddCommand(vcfStripCmd)
 	rootCmd.AddCommand(vcfConcatCmd)
 	rootCmd.AddCommand(vcfMergeCmd)
